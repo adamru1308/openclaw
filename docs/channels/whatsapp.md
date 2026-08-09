@@ -734,6 +734,33 @@ Behavior notes:
   </Accordion>
 </AccordionGroup>
 
+## Direct-mention fallback
+
+Use `channels.whatsapp.directMentionFallbackByGroup` when a bot must answer a native WhatsApp group mention even if the model returns `NO_REPLY` or a clean empty response.
+
+- `off` keeps the normal silent-reply behavior. This is the default.
+- `static` sends `You mentioned me — what do you need?` without retrying the model.
+- `retry` continues an embedded agent turn once with a hidden instruction to answer, then sends the static clarification if the retry is still silent. Native CLI-backed agents use the static clarification without replaying the CLI command because OpenClaw cannot prove that replaying native CLI tools is side-effect-free.
+
+The fallback applies only when WhatsApp's native mention metadata identifies the bot. Text-pattern matches, phone-number text, quoted replies, and implicit mentions do not enable it. A clean answer produced by the embedded retry is delivered as the mention reply. The fallback refuses to retry or add a clarification after a tool delivery, accepted child session, deferred tool work, or other committed side effect.
+
+Exact group JIDs take precedence over `"*"`. An exact `off` entry can therefore opt a group out of a wildcard default. This map is separate from `channels.whatsapp.groups`, so adding a canary entry does not admit or block any group.
+
+```json5
+{
+  channels: {
+    whatsapp: {
+      directMentionFallbackByGroup: {
+        "YOUR_GROUP_JID@g.us": "retry",
+        "*": "off",
+      },
+    },
+  },
+}
+```
+
+The setting is also available inside a WhatsApp account entry. When an account defines `directMentionFallbackByGroup`, that account's map replaces the root map rather than merging with it, so repeat any wildcard behavior the account should retain.
+
 ## System prompts
 
 WhatsApp supports Telegram-style system prompts for groups and direct chats via the `groups` and `direct` maps.

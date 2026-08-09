@@ -1756,6 +1756,24 @@ describe("runWithModelFallback", () => {
     expect(errorCall.error).toBe(unknownError);
   });
 
+  it("stops before the next candidate when the caller exhausts a shared retry budget", async () => {
+    const cfg = makeCfg();
+    const retryFailure = new Error("required-visible retry failed before normalization");
+    const run = vi.fn().mockRejectedValueOnce(retryFailure).mockResolvedValueOnce("too late");
+
+    await expect(
+      runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        run,
+        shouldStopFallbackOnError: () => true,
+      }),
+    ).rejects.toBe(retryFailure);
+
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("throws unrecognized error on last candidate", async () => {
     const cfg = makeCfg();
     const run = vi.fn().mockRejectedValueOnce(new Error("something weird"));

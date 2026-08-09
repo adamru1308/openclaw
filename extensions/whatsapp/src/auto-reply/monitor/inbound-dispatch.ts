@@ -13,6 +13,8 @@ import { deliverInboundReplyWithMessageSendContext } from "openclaw/plugin-sdk/c
 import { buildInboundHistoryFromEntries } from "openclaw/plugin-sdk/reply-history";
 import type { FinalizedMsgContext } from "openclaw/plugin-sdk/reply-runtime";
 import { normalizeStringEntries } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { resolveMergedWhatsAppAccountConfig } from "../../account-config.js";
+import { resolveWhatsAppDirectMentionFallbackMode } from "../../direct-mention-fallback.js";
 import { requireWhatsAppInboundAdmission } from "../../inbound/admission.js";
 import type { AdmittedWebInboundMessage } from "../../inbound/types.js";
 import {
@@ -48,6 +50,9 @@ import {
 } from "./inbound-dispatch.runtime.js";
 
 type ReplyLifecycleKind = "tool" | "block" | "final";
+const DIRECT_MENTION_RETRY_INSTRUCTION =
+  "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.";
+const DIRECT_MENTION_FALLBACK_TEXT = "You mentioned me — what do you need?";
 type ChannelReplyOnModelSelected = NonNullable<
   ReturnType<typeof createChannelMessageReplyPipeline>["onModelSelected"]
 >;
@@ -389,6 +394,7 @@ export async function buildWhatsAppInboundContext(params: {
             mentions: {
               canDetectMention: conversationKind === "group",
               wasMentioned: params.msg.wasMentioned,
+              explicitlyMentionedBot: params.msg.explicitlyMentionedBot,
             },
           }
         : {}),
@@ -610,6 +616,16 @@ export async function dispatchWhatsAppBufferedReply(params: {
         })
       : undefined;
   const sourceRepliesAreToolOnly = sourceReplyDeliveryMode === "message_tool_only";
+  const directMentionFallbackMode =
+    conversationKind === "group" && params.msg.explicitlyMentionedBot === true
+      ? resolveWhatsAppDirectMentionFallbackMode({
+          groupId: conversationId,
+          modesByGroup: resolveMergedWhatsAppAccountConfig({
+            cfg: params.cfg,
+            accountId: params.route.accountId,
+          }).directMentionFallbackByGroup,
+        })
+      : "off";
   const disableBlockStreaming = sourceRepliesAreToolOnly
     ? true
     : resolveWhatsAppDisableBlockStreaming(params.cfg);
@@ -813,6 +829,15 @@ export async function dispatchWhatsAppBufferedReply(params: {
         sourceRepliesAreToolOnly && conversationKind === "group" && !params.msg.wasMentioned,
       disableBlockStreaming,
       ...(sourceReplyDeliveryMode ? { sourceReplyDeliveryMode } : {}),
+      ...(directMentionFallbackMode !== "off"
+        ? {
+            requiredVisibleReply: {
+              retryInstruction: DIRECT_MENTION_RETRY_INSTRUCTION,
+              fallbackText: DIRECT_MENTION_FALLBACK_TEXT,
+              maxRetries: directMentionFallbackMode === "retry" ? (1 as const) : (0 as const),
+            },
+          }
+        : {}),
       onModelSelected: params.onModelSelected,
       ...(statusReactionController
         ? {

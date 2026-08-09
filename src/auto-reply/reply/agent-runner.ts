@@ -115,6 +115,7 @@ import {
   refreshQueuedFollowupSession,
   scheduleFollowupDrain,
   type FollowupRun,
+  type EnqueueFollowupRunOutcome,
   type QueueSettings,
 } from "./queue.js";
 import { createReplyMediaContext } from "./reply-media-paths.js";
@@ -127,6 +128,10 @@ import {
 import { createReplyToModeFilterForChannel, resolveReplyToMode } from "./reply-threading.js";
 import { admitReplyTurn, resolveReplyTurnKind } from "./reply-turn-admission.js";
 import { recordReplyUsageState } from "./reply-usage-state.js";
+import {
+  hasRequiredVisibleReplySideEffectEvidence,
+  resolveRequiredVisibleReplyPayloads,
+} from "./required-visible-reply.js";
 import { resolveRoutedDeliveryThreadId } from "./routed-delivery-thread.js";
 import { incrementRunCompactionCount, persistRunSessionUsage } from "./session-run-accounting.js";
 import { resolveSourceReplyVisibilityPolicy } from "./source-reply-delivery-mode.js";
@@ -274,12 +279,14 @@ function hasSuccessfulSideEffectDelivery(params: {
   didSendViaMessagingTool?: boolean;
   successfulCronAdds?: number;
   didSendDeterministicApprovalPrompt?: boolean;
+  acceptedSessionSpawns?: unknown[];
 }): boolean {
   return (
     params.didSendViaMessagingTool === true ||
     hasSuccessfulSourceReplyDelivery(params) ||
     (params.successfulCronAdds ?? 0) > 0 ||
-    params.didSendDeterministicApprovalPrompt === true
+    params.didSendDeterministicApprovalPrompt === true ||
+    (params.acceptedSessionSpawns?.length ?? 0) > 0
   );
 }
 
@@ -1240,8 +1247,12 @@ export async function runReplyAgent(params: {
       config: followupRun.run.config,
       attributes: traceAttributes,
     });
-  const effectiveShouldSteer = !isHeartbeat && !effectiveResetTriggered && shouldSteer;
-  const effectiveShouldFollowup = !effectiveResetTriggered && shouldFollowup;
+  const hasRequiredVisibleReply = Boolean(followupRun.run.requiredVisibleReply);
+  const effectiveShouldSteer =
+    !hasRequiredVisibleReply && !isHeartbeat && !effectiveResetTriggered && shouldSteer;
+  const effectiveShouldFollowup =
+    !effectiveResetTriggered &&
+    (shouldFollowup || (hasRequiredVisibleReply && isActive && !isHeartbeat));
   const typingSignals = createTypingSignaler({
     typing,
     mode: typingMode,
@@ -1331,6 +1342,7 @@ export async function runReplyAgent(params: {
   }
 
   if (activeRunQueueAction === "enqueue-followup") {
+    let enqueueOutcome: EnqueueFollowupRunOutcome | undefined;
     const enqueued = enqueueFollowupRun(
       queueKey,
       followupRun,
@@ -1338,9 +1350,18 @@ export async function runReplyAgent(params: {
       "message-id",
       queuedRunFollowupTurn,
       false,
+      (outcome) => {
+        enqueueOutcome = outcome;
+      },
     );
     if (!enqueued) {
       typing.cleanup();
+      if (enqueueOutcome?.status === "rejected" && enqueueOutcome.reason === "overflow") {
+        const fallbackText = followupRun.run.requiredVisibleReply?.policy.fallbackText.trim();
+        if (fallbackText) {
+          return markReplyPayloadForSourceSuppressionDelivery({ text: fallbackText });
+        }
+      }
       return undefined;
     }
     // The queue must stay dormant while the active owner can still collect
@@ -1762,7 +1783,16 @@ export async function runReplyAgent(params: {
       if (!replyOperation.result) {
         replyOperation.fail("run_failed", new Error("reply operation exited with final payload"));
       }
-      return returnWithQueuedFollowupDrain(runOutcome.payload);
+      const requiredVisibleReplyResolution = resolveRequiredVisibleReplyPayloads({
+        runtime: followupRun.run.requiredVisibleReply,
+        payloads: [runOutcome.payload],
+        sourceReplyDeliveryMode: followupRun.run.sourceReplyDeliveryMode,
+        operationAborted: replyOperation.result?.kind === "aborted",
+        sideEffectEvidence: false,
+      });
+      return returnWithQueuedFollowupDrain(
+        requiredVisibleReplyResolution.payloads[0] ?? runOutcome.payload,
+      );
     }
 
     const {
@@ -1804,7 +1834,7 @@ export async function runReplyAgent(params: {
       }
     }
 
-    const payloadArray = runResult.payloads ?? [];
+    let payloadArray = runResult.payloads ?? [];
 
     if (blockReplyPipeline) {
       await blockReplyPipeline.flush({ force: true });
@@ -2008,6 +2038,7 @@ export async function runReplyAgent(params: {
       didSendViaMessagingTool: runResult.didSendViaMessagingTool,
       successfulCronAdds: runResult.successfulCronAdds,
       didSendDeterministicApprovalPrompt: runResult.didSendDeterministicApprovalPrompt,
+      acceptedSessionSpawns: runResult.acceptedSessionSpawns,
     });
     const successfulSourceReplyDelivery = hasSuccessfulSourceReplyDelivery({
       blockReplyPipeline,
@@ -2019,6 +2050,36 @@ export async function runReplyAgent(params: {
     const committedMessagingToolSourceReplyDelivery =
       runResult.didDeliverSourceReplyViaMessageTool === true ||
       hasVisibleAgentPayload({ payloads: runResult.messagingToolSourceReplyPayloads });
+    // Cross-target message-tool sends are side effects, not source replies.
+    // Only source delivery blocks the retry answer to prevent a duplicate.
+    const committedDirectSourceReplyDelivery =
+      Boolean(blockReplyPipeline?.didStream() && !blockReplyPipeline.isAborted()) ||
+      (directlySentBlockKeys?.size ?? 0) > 0 ||
+      committedMessagingToolSourceReplyDelivery;
+    const requiredVisibleReply = followupRun.run.requiredVisibleReply;
+    const requiredVisibleReplyResolution = resolveRequiredVisibleReplyPayloads({
+      runtime: requiredVisibleReply,
+      payloads: payloadArray,
+      sourceReplyDeliveryMode: followupRun.run.sourceReplyDeliveryMode,
+      sourceReplyAlreadyDelivered: committedDirectSourceReplyDelivery,
+      operationAborted: replyOperation.result?.kind === "aborted",
+      sideEffectEvidence:
+        successfulSideEffectDelivery ||
+        committedMessagingToolSourceReplyDelivery ||
+        hasRequiredVisibleReplySideEffectEvidence(runResult),
+      allowStaticSilenceInference: usedCliProvider,
+    });
+    payloadArray = requiredVisibleReplyResolution.payloads;
+    const requiredVisibleReplyFallbackApplied = requiredVisibleReplyResolution.fallbackApplied;
+    if (
+      usedCliProvider &&
+      requiredVisibleReplyFallbackApplied &&
+      requiredVisibleReply?.silenceObserved !== true
+    ) {
+      logVerbose(
+        "required visible reply: CLI silence uses static fallback because native CLI replay safety is unavailable",
+      );
+    }
     if (
       opts?.sourceReplyDeliveryMode === "message_tool_only" &&
       committedMessagingToolSourceReplyDelivery
@@ -2050,6 +2111,7 @@ export async function runReplyAgent(params: {
 
     const fallbackNoticePayloads: ReplyPayload[] = [];
     if (
+      !requiredVisibleReplyFallbackApplied &&
       !fallbackExhausted &&
       !preserveUserFacingSessionState &&
       fallbackTransition.fallbackTransitioned
@@ -2087,6 +2149,7 @@ export async function runReplyAgent(params: {
       }
     }
     if (
+      !requiredVisibleReplyFallbackApplied &&
       !fallbackExhausted &&
       !preserveUserFacingSessionState &&
       fallbackTransition.fallbackCleared

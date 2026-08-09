@@ -116,6 +116,8 @@ type RouteReplyResult = {
   messageId?: string;
   /** Error message if the send failed. */
   error?: string;
+  /** True when at least one provider message was sent before a later chunk failed. */
+  sentBeforeError?: boolean;
 };
 
 /**
@@ -311,7 +313,14 @@ export async function routeReply(params: RouteReplyParams): Promise<RouteReplyRe
             }
           : undefined,
     });
-    if (send.status === "failed" || send.status === "partial_failed") {
+    if (send.status === "partial_failed") {
+      return {
+        ok: false,
+        error: `Failed to route reply to ${channel}: ${formatErrorMessage(send.error)}`,
+        sentBeforeError: true,
+      };
+    }
+    if (send.status === "failed") {
       throw send.error;
     }
     if (

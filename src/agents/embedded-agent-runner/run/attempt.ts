@@ -503,6 +503,10 @@ import {
   shouldPreemptivelyCompactBeforePrompt,
 } from "./preemptive-compaction.js";
 import {
+  isReplaySafeRequiredVisibleReplyTerminalSilence,
+  REQUIRED_VISIBLE_REPLY_REVISION_REASON,
+} from "./required-visible-reply.js";
+import {
   buildCurrentInboundPrompt,
   buildRuntimeContextCustomMessage,
   resolveRuntimeContextPromptParts,
@@ -3434,7 +3438,7 @@ export async function runEmbeddedAttempt(
       const onBlockReplyFlush = params.onBlockReplyFlush
         ? bindOwnedSessionTranscriptWrites(ownedTranscriptWriteContext, params.onBlockReplyFlush)
         : undefined;
-      const onBeforeTerminalDelivery = hookRunner?.hasHooks("before_agent_finalize")
+      const onBeforeAgentFinalizeHook = hookRunner?.hasHooks("before_agent_finalize")
         ? async (event: {
             messages: AgentMessage[];
             willRetry: boolean;
@@ -3545,6 +3549,52 @@ export async function runEmbeddedAttempt(
             return { suppressTerminalDelivery: true };
           }
         : undefined;
+      const requiredVisibleReply = params.requiredVisibleReply;
+      const onBeforeTerminalDelivery = requiredVisibleReply
+        ? async (event: {
+            messages: AgentMessage[];
+            willRetry: boolean;
+            lastAssistant?: AgentMessage;
+            assistantTexts: readonly string[];
+            hasAssistantVisibleText: boolean;
+            isError: boolean;
+            incompleteTerminalAssistant: boolean;
+            hadDeterministicSideEffect: boolean;
+          }): Promise<void | { suppressTerminalDelivery: true }> => {
+            if (!event.willRetry && !beforeAgentFinalizeRevisionReason) {
+              if (event.hadDeterministicSideEffect) {
+                requiredVisibleReply.unsafeObserved = true;
+              } else if (
+                event.incompleteTerminalAssistant &&
+                !requiredVisibleReply.silenceObserved
+              ) {
+                requiredVisibleReply.unsafeObserved = true;
+              } else if (
+                isReplaySafeRequiredVisibleReplyTerminalSilence({
+                  ...event,
+                  aborted,
+                  timedOut,
+                  promptError,
+                })
+              ) {
+                requiredVisibleReply.silenceObserved = true;
+                if (
+                  requiredVisibleReply.retriesAttempted < requiredVisibleReply.policy.maxRetries
+                ) {
+                  requiredVisibleReply.retriesAttempted += 1;
+                  beforeAgentFinalizeRevisionReason = REQUIRED_VISIBLE_REPLY_REVISION_REASON;
+                  return { suppressTerminalDelivery: true };
+                }
+              }
+            }
+            // One direct-mention retry is the terminal generation budget. Do
+            // not let an optional finalize hook add another hidden generation.
+            if (requiredVisibleReply.silenceObserved) {
+              return;
+            }
+            return await onBeforeAgentFinalizeHook?.(event);
+          }
+        : onBeforeAgentFinalizeHook;
 
       let toolMetasForTerminal: readonly AsyncStartedToolMeta[] = [];
       const subscription = subscribeEmbeddedAgentSession(

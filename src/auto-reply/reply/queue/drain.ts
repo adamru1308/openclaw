@@ -126,6 +126,7 @@ export function resolveFollowupAuthorizationKey(run: FollowupRun["run"]): string
 export function resolveFollowupDeliveryContextKey(run: FollowupRun): string {
   const execution = run.run;
   const provenance = execution.inputProvenance;
+  const requiredVisibleReplyPolicy = execution.requiredVisibleReply?.policy;
   return JSON.stringify([
     channelRouteDedupeKey({
       channel: run.originatingChannel,
@@ -162,6 +163,9 @@ export function resolveFollowupDeliveryContextKey(run: FollowupRun): string {
     execution.allowEmptyAssistantReplyAsSilent === true,
     execution.suppressNextUserMessagePersistence === true,
     execution.suppressTranscriptOnlyAssistantPersistence === true,
+    requiredVisibleReplyPolicy?.retryInstruction ?? "",
+    requiredVisibleReplyPolicy?.fallbackText ?? "",
+    requiredVisibleReplyPolicy?.maxRetries ?? "",
     execution.blockReplyBreak,
   ]);
 }
@@ -246,6 +250,7 @@ function hasCurrentTurnRuntimeMetadata(item: FollowupRun): boolean {
 function hasRuntimeOnlyFollowupMetadata(item: FollowupRun): boolean {
   return Boolean(
     hasCurrentTurnRuntimeMetadata(item) ||
+    item.run.requiredVisibleReply ||
     item.abortSignal ||
     item.deliveryCorrelations?.length ||
     item.queuedLifecycle,

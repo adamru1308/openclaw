@@ -109,6 +109,60 @@ describe("followup queue collect routing", () => {
     expect(calls[0]?.originatingChatType).toBe("channel");
   });
 
+  it("keeps required-visible turns separate from ambient collect batches", async () => {
+    const key = `test-collect-required-visible-${Date.now()}`;
+    const calls: FollowupRun[] = [];
+    const done = createDeferred<void>();
+    const settings: QueueSettings = {
+      mode: "collect",
+      debounceMs: 0,
+      cap: 50,
+      dropPolicy: "summarize",
+    };
+    const mentioned = createRun({
+      prompt: "direct mention",
+      originatingChannel: "whatsapp",
+      originatingTo: "group:one",
+      originatingChatType: "group",
+    });
+    mentioned.run.requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+
+    enqueueFollowupRun(
+      key,
+      createRun({
+        prompt: "ambient message",
+        originatingChannel: "whatsapp",
+        originatingTo: "group:one",
+        originatingChatType: "group",
+      }),
+      settings,
+    );
+    enqueueFollowupRun(key, mentioned, settings);
+
+    scheduleFollowupDrain(key, async (run) => {
+      calls.push(run);
+      if (calls.length === 2) {
+        done.resolve();
+      }
+    });
+    await done.promise;
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.prompt).toBe("ambient message");
+    expect(calls[0]?.run.requiredVisibleReply).toBeUndefined();
+    expect(calls[1]?.prompt).toBe("direct mention");
+    expect(calls[1]?.run.requiredVisibleReply).toBe(mentioned.run.requiredVisibleReply);
+  });
+
   it("collects Slack top-level messages when reply anchors are disabled", async () => {
     const key = `test-collect-slack-reply-off-${Date.now()}`;
     const calls: FollowupRun[] = [];

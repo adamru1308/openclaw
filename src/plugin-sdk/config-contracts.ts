@@ -55,4 +55,5 @@ export type {
   TtsConfig,
   TtsModelOverrideConfig,
   TtsProvider,
+  WhatsAppDirectMentionFallbackMode,
 } from "../config/types.js";

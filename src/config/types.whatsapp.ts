@@ -23,6 +23,8 @@ export type WhatsAppActionConfig = {
 
 export type WhatsAppReactionLevel = ReactionLevel;
 
+export type WhatsAppDirectMentionFallbackMode = "off" | "static" | "retry";
+
 export type WhatsAppGroupConfig = {
   requireMention?: boolean;
   tools?: GroupToolPolicyConfig;
@@ -73,6 +75,11 @@ type WhatsAppSharedConfig = {
   groupPolicy?: GroupPolicy;
   /** Scope configured groupChat mentionPatterns to selected WhatsApp conversation IDs. */
   mentionPatterns?: MentionPatternsPolicyConfig;
+  /**
+   * Direct-mention fallback mode by WhatsApp group JID. Exact entries override
+   * the optional `*` default. Omitted entries default to `off`.
+   */
+  directMentionFallbackByGroup?: Record<string, WhatsAppDirectMentionFallbackMode>;
   /** Supplemental context visibility policy (all|allowlist|allowlist_quote). */
   contextVisibility?: ContextVisibilityMode;
   /** Max group messages to keep as history context (0 disables). */

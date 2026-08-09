@@ -24,6 +24,26 @@ const runPreflightCompactionIfNeededMock = vi.fn();
 const resolveCommandSecretRefsViaGatewayMock = vi.fn();
 const resolveQueuedReplyExecutionConfigMock = vi.fn();
 const resolveProviderFollowupFallbackRouteMock = vi.fn();
+type TestFallbackClassification = Record<string, unknown> | null | undefined;
+type TestFallbackRunnerParams = {
+  provider: string;
+  model: string;
+  run: (provider: string, model: string) => Promise<unknown>;
+  classifyResult?: (params: {
+    result: unknown;
+    provider: string;
+    model: string;
+    attempt: number;
+    total: number;
+  }) => TestFallbackClassification | Promise<TestFallbackClassification>;
+  shouldStopFallbackOnError?: (params: {
+    provider: string;
+    model: string;
+    error: unknown;
+    attempt: number;
+    total: number;
+  }) => boolean | Promise<boolean>;
+};
 let resolveQueuedReplyExecutionConfigActual:
   | (typeof import("./agent-runner-utils.js"))["resolveQueuedReplyExecutionConfig"]
   | undefined;
@@ -1115,6 +1135,248 @@ describe("createFollowupRunner runtime config", () => {
       suppressNextUserMessagePersistence: false,
     });
     expect(call.onUserMessagePersisted).toEqual(expect.any(Function));
+  });
+
+  it("delivers one static clarification for queued CLI silence without replaying CLI", async () => {
+    const runtimeConfig: OpenClawConfig = {
+      agents: {
+        defaults: {
+          cliBackends: {
+            "claude-cli": { command: "claude" },
+          },
+          models: {
+            "anthropic/claude-opus-4-7": { agentRuntime: { id: "claude-cli" } },
+          },
+        },
+      },
+    };
+    const sessionEntry: SessionEntry = {
+      sessionId: "session-cli-required-visible",
+      updatedAt: Date.now(),
+    };
+    runCliAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "NO_REPLY" }],
+      meta: {
+        agentMeta: {
+          provider: "claude-cli",
+          model: "claude-opus-4-7",
+        },
+      },
+    });
+
+    const runner = createFollowupRunner({
+      typing: createMockTypingController(),
+      typingMode: "instant",
+      sessionEntry,
+      sessionStore: { main: sessionEntry },
+      sessionKey: "main",
+      defaultModel: "anthropic/claude-opus-4-7",
+    });
+
+    await runner(
+      createQueuedRun({
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        messageId: "queued-required-visible-cli",
+        run: {
+          config: runtimeConfig,
+          sessionId: "session-cli-required-visible",
+          provider: "anthropic",
+          model: "claude-opus-4-7",
+          messageProvider: "discord",
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 0,
+            silenceObserved: false,
+            unsafeObserved: false,
+          },
+        },
+      }),
+    );
+
+    expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(runCliAgentMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      }),
+    );
+  });
+
+  it("defers clean queued CLI emptiness to one static clarification", async () => {
+    const runtimeConfig: OpenClawConfig = {
+      agents: {
+        defaults: {
+          cliBackends: {
+            "codex-cli": { command: "codex" },
+          },
+        },
+      },
+    };
+    const sessionEntry: SessionEntry = {
+      sessionId: "session-cli-required-visible-empty",
+      updatedAt: Date.now(),
+    };
+    runCliAgentMock.mockResolvedValueOnce({
+      payloads: [],
+      meta: {
+        agentMeta: {
+          provider: "codex-cli",
+          model: "gpt-5.4",
+        },
+      },
+    });
+    runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "A second candidate must not run." }],
+      meta: {},
+    });
+    runWithModelFallbackMock.mockImplementationOnce(async (params: TestFallbackRunnerParams) => {
+      const result = await params.run("codex-cli", "gpt-5.4");
+      const classification = await params.classifyResult?.({
+        result,
+        provider: "codex-cli",
+        model: "gpt-5.4",
+        attempt: 1,
+        total: 2,
+      });
+      if (classification) {
+        return {
+          outcome: "completed" as const,
+          result: await params.run("anthropic", "claude-opus-4-7"),
+          provider: "anthropic",
+          model: "claude-opus-4-7",
+        };
+      }
+      return {
+        outcome: "completed" as const,
+        result,
+        provider: "codex-cli",
+        model: "gpt-5.4",
+      };
+    });
+
+    const runner = createFollowupRunner({
+      typing: createMockTypingController(),
+      typingMode: "instant",
+      sessionEntry,
+      sessionStore: { main: sessionEntry },
+      sessionKey: "main",
+      defaultModel: "codex-cli/gpt-5.4",
+    });
+
+    await runner(
+      createQueuedRun({
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        messageId: "queued-required-visible-cli-empty",
+        run: {
+          config: runtimeConfig,
+          sessionId: "session-cli-required-visible-empty",
+          provider: "codex-cli",
+          model: "gpt-5.4",
+          messageProvider: "discord",
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 0,
+            silenceObserved: false,
+          },
+        },
+      }),
+    );
+
+    expect(runCliAgentMock).toHaveBeenCalledTimes(1);
+    expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      }),
+    );
+  });
+
+  it("does not start a third queued generation after the required retry throws", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction: "Answer the direct mention or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+      unsafeObserved: false,
+    };
+    const retryFailure = new Error("required-visible retry failed before normalization");
+    runEmbeddedAgentMock
+      .mockImplementationOnce(async () => {
+        requiredVisibleReply.silenceObserved = true;
+        requiredVisibleReply.retriesAttempted = 1;
+        throw retryFailure;
+      })
+      .mockResolvedValueOnce({
+        payloads: [{ text: "A third generation must not run." }],
+        meta: {},
+      });
+    runWithModelFallbackMock.mockImplementationOnce(async (params: TestFallbackRunnerParams) => {
+      try {
+        await params.run("anthropic", "claude-opus-4-7");
+      } catch (error) {
+        const shouldStop = await params.shouldStopFallbackOnError?.({
+          provider: "anthropic",
+          model: "claude-opus-4-7",
+          error,
+          attempt: 1,
+          total: 2,
+        });
+        if (shouldStop) {
+          throw error;
+        }
+        return {
+          outcome: "completed" as const,
+          result: await params.run("openai", "gpt-5.4"),
+          provider: "openai",
+          model: "gpt-5.4",
+        };
+      }
+      throw new Error("expected required-visible retry failure");
+    });
+
+    const runner = createFollowupRunner({
+      typing: createMockTypingController(),
+      typingMode: "instant",
+      sessionKey: "main",
+      defaultModel: "anthropic/claude-opus-4-7",
+    });
+
+    await runner(
+      createQueuedRun({
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          provider: "anthropic",
+          model: "claude-opus-4-7",
+          messageProvider: "discord",
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply,
+        },
+      }),
+    );
+
+    expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    expect(requiredVisibleReply.unsafeObserved).toBe(true);
+    expect(routeReplyMock).not.toHaveBeenCalled();
   });
 
   it("reuses CLI session bindings for queued room-event followups", async () => {
@@ -4000,6 +4262,25 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
     expectBlockReplyText(onBlockReply, "hello world!");
   });
 
+  it("does not resend a same-channel payload after a partial provider send", async () => {
+    routeReplyMock.mockResolvedValue({
+      ok: false,
+      error: "later chunk failed",
+      sentBeforeError: true,
+    });
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: { payloads: [{ text: "hello world!" }] },
+      queued: {
+        ...baseQueuedRun("discord"),
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+      } as FollowupRun,
+    });
+
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
   it("uses dispatcher when origin routing metadata is incomplete", async () => {
     const { onBlockReply } = await runMessagingCase({
       agentResult: { payloads: [{ text: "hello world!" }] },
@@ -4065,6 +4346,304 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
     const runArg = requireMockCallArg(runEmbeddedAgentMock, 0);
     expect(runArg.sourceReplyDeliveryMode).toBe("message_tool_only");
     expect(runArg.forceMessageTool).toBe(true);
+    expect(routeReplyMock).not.toHaveBeenCalled();
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("delivers one static clarification for exhausted queued required silence", async () => {
+    const queued = baseQueuedRun("discord");
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 1,
+      silenceObserved: true,
+    };
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "NO_REPLY" }],
+        meta: {
+          replayInvalid: true,
+          requiredVisibleReplyFallbackSafe: true,
+        },
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply,
+        },
+      } as FollowupRun,
+    });
+
+    const runArg = requireMockCallArg(runEmbeddedAgentMock, 0);
+    expect(runArg.requiredVisibleReply).toBe(requiredVisibleReply);
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      }),
+    );
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("delivers one static clarification for a replay-safe queued incomplete retry", async () => {
+    const queued = baseQueuedRun("discord");
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 1,
+      silenceObserved: true,
+    };
+    runWithModelFallbackMock.mockImplementationOnce(async (params: TestFallbackRunnerParams) => {
+      const result = await params.run("anthropic", "claude-opus-4-6");
+      const classification = await params.classifyResult?.({
+        result,
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        attempt: 1,
+        total: 2,
+      });
+      if (classification) {
+        const classifiedError = new Error("fallback-safe incomplete retry terminal");
+        const shouldStop = await params.shouldStopFallbackOnError?.({
+          provider: "anthropic",
+          model: "claude-opus-4-6",
+          error: classifiedError,
+          attempt: 1,
+          total: 2,
+        });
+        if (shouldStop) {
+          throw classifiedError;
+        }
+        return {
+          outcome: "completed" as const,
+          result: await params.run("openai", "gpt-5.4"),
+          provider: "openai",
+          model: "gpt-5.4",
+        };
+      }
+      return {
+        outcome: "completed" as const,
+        result,
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+      };
+    });
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "Agent couldn't generate a response.", isError: true }],
+        meta: {
+          replayInvalid: true,
+          error: {
+            kind: "incomplete_turn",
+            message: "Agent couldn't generate a response.",
+            fallbackSafe: true,
+          },
+        },
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply,
+        },
+      } as FollowupRun,
+    });
+
+    expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      }),
+    );
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("keeps queued required silence private after a restart abort", async () => {
+    const queued = baseQueuedRun("discord");
+    const onBlockReply = createAsyncReplySpy();
+    runEmbeddedAgentMock.mockImplementationOnce(async () => {
+      replyRunRegistryForTest.get("main")?.abortForRestart();
+      return { payloads: [{ text: "NO_REPLY" }], meta: {} };
+    });
+    const runner = createMessagingDedupeRunner(onBlockReply);
+
+    await runner({
+      ...queued,
+      originatingChannel: "discord",
+      originatingTo: "channel:C1",
+      run: {
+        ...queued.run,
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    } as FollowupRun);
+
+    expect(routeReplyMock).not.toHaveBeenCalled();
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("delivers a successful queued required-visible retry answer", async () => {
+    const queued = baseQueuedRun("discord");
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "I can help with the pool pump estimate." }],
+        meta: { toolSummary: { calls: 1 } },
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 1,
+            silenceObserved: true,
+          },
+        },
+      } as FollowupRun,
+    });
+
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "I can help with the pool pump estimate." }),
+      }),
+    );
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("delivers a queued required-visible answer after a non-source side effect", async () => {
+    const queued = baseQueuedRun("discord");
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "The scheduled check is ready." }],
+        successfulCronAdds: 1,
+        meta: { replayInvalid: true },
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 1,
+            silenceObserved: true,
+          },
+        },
+      } as FollowupRun,
+    });
+
+    expect(routeReplyMock).toHaveBeenCalledTimes(1);
+    expect(routeReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ text: "The scheduled check is ready." }),
+      }),
+    );
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("does not duplicate a queued required-visible answer already sent to the source", async () => {
+    const queued = baseQueuedRun("discord");
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "This private final must not be sent again." }],
+        didDeliverSourceReplyViaMessageTool: true,
+        messagingToolSourceReplyPayloads: [{ text: "Already delivered to the source." }],
+        meta: {},
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 1,
+            silenceObserved: true,
+          },
+        },
+      } as FollowupRun,
+    });
+
+    expect(routeReplyMock).not.toHaveBeenCalled();
+    expect(onBlockReply).not.toHaveBeenCalled();
+  });
+
+  it("does not clarify queued silence after accepting a child session", async () => {
+    const queued = baseQueuedRun("discord");
+    const { onBlockReply } = await runMessagingCase({
+      agentResult: {
+        payloads: [{ text: "NO_REPLY" }],
+        acceptedSessionSpawns: [{ childSessionKey: "agent:child:one", runId: "child-run" }],
+      },
+      queued: {
+        ...queued,
+        originatingChannel: "discord",
+        originatingTo: "channel:C1",
+        run: {
+          ...queued.run,
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 1,
+            silenceObserved: true,
+          },
+        },
+      } as FollowupRun,
+    });
+
     expect(routeReplyMock).not.toHaveBeenCalled();
     expect(onBlockReply).not.toHaveBeenCalled();
   });

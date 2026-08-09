@@ -17,6 +17,7 @@ import type { SkillSnapshot } from "../../../skills/types.js";
 import type {
   QueuedReplyDeliveryCorrelation,
   QueuedReplyLifecycle,
+  RequiredVisibleReplyRuntime,
   SourceReplyDeliveryMode,
 } from "../../get-reply-options.types.js";
 import type { OriginatingChannelType } from "../../templating.js";
@@ -34,6 +35,10 @@ export type QueueSettings = {
 };
 
 export type QueueDedupeMode = "message-id" | "prompt" | "none";
+
+export type EnqueueFollowupRunOutcome =
+  | { status: "enqueued" }
+  | { status: "rejected"; reason: "aborted" | "duplicate" | "overflow" };
 
 export class FollowupRunDeferredError extends Error {
   constructor(message = "Follow-up run deferred") {
@@ -153,6 +158,8 @@ export type FollowupRun = {
     skipProviderRuntimeHints?: boolean;
     silentExpected?: boolean;
     allowEmptyAssistantReplyAsSilent?: boolean;
+    /** One shared retry budget prevents each fallback model from retrying the same inbound turn. */
+    requiredVisibleReply?: RequiredVisibleReplyRuntime;
     suppressNextUserMessagePersistence?: boolean;
     suppressTranscriptOnlyAssistantPersistence?: boolean;
   };

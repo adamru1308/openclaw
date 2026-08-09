@@ -26,6 +26,11 @@ type CapturedDispatchParams = {
   };
   replyOptions?: {
     disableBlockStreaming?: boolean;
+    requiredVisibleReply?: {
+      retryInstruction: string;
+      fallbackText: string;
+      maxRetries: 0 | 1;
+    };
     sourceReplyDeliveryMode?: "automatic" | "message_tool_only";
     suppressTyping?: boolean;
   };
@@ -378,6 +383,105 @@ describe("whatsapp inbound dispatch", () => {
       SenderE164: "+15550002222",
       OriginatingChannel: "whatsapp",
       OriginatingTo: "123@g.us",
+    });
+  });
+
+  it("enables one retry for a configured strict native group mention", async () => {
+    await dispatchBufferedReply({
+      cfg: {
+        channels: {
+          whatsapp: {
+            directMentionFallbackByGroup: { "123@g.us": "retry" },
+          },
+        },
+      } as never,
+      msg: makeMsg({
+        admission: groupAdmission("123@g.us"),
+        wasMentioned: true,
+        explicitlyMentionedBot: true,
+      }),
+      route: makeRoute({
+        sessionKey: "agent:main:whatsapp:group:123@g.us",
+      }),
+    });
+
+    expect(getCapturedReplyOptions()?.requiredVisibleReply).toEqual({
+      retryInstruction:
+        "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+      fallbackText: "You mentioned me — what do you need?",
+      maxRetries: 1,
+    });
+  });
+
+  it("enables static clarification without a retry for a configured strict native mention", async () => {
+    await dispatchBufferedReply({
+      cfg: {
+        channels: {
+          whatsapp: {
+            directMentionFallbackByGroup: { "123@g.us": "static" },
+          },
+        },
+      } as never,
+      msg: makeMsg({
+        admission: groupAdmission("123@g.us"),
+        wasMentioned: true,
+        explicitlyMentionedBot: true,
+      }),
+      route: makeRoute({
+        sessionKey: "agent:main:whatsapp:group:123@g.us",
+      }),
+    });
+
+    expect(getCapturedReplyOptions()?.requiredVisibleReply).toEqual({
+      retryInstruction:
+        "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+      fallbackText: "You mentioned me — what do you need?",
+      maxRetries: 0,
+    });
+  });
+
+  it("does not enable fallback for a text-only mention match", async () => {
+    await dispatchBufferedReply({
+      cfg: {
+        channels: {
+          whatsapp: {
+            directMentionFallbackByGroup: { "123@g.us": "retry" },
+          },
+        },
+      } as never,
+      msg: makeMsg({
+        admission: groupAdmission("123@g.us"),
+        wasMentioned: true,
+        explicitlyMentionedBot: false,
+      }),
+      route: makeRoute({
+        sessionKey: "agent:main:whatsapp:group:123@g.us",
+      }),
+    });
+
+    expect(getCapturedReplyOptions()?.requiredVisibleReply).toBeUndefined();
+  });
+
+  it("projects the strict native bot mention into finalized context", async () => {
+    const ctx = await buildWhatsAppInboundContext({
+      combinedBody: "Alice: @bot hi",
+      groupHistory: [],
+      groupMemberRoster: new Map(),
+      msg: makeMsg({
+        admission: groupAdmission("123@g.us"),
+        wasMentioned: true,
+        explicitlyMentionedBot: true,
+      }),
+      route: makeRoute({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
+      sender: {
+        name: "Alice",
+        e164: "+15550002222",
+      },
+    });
+
+    expectRecordFields(requireRecord(ctx, "inbound context"), {
+      WasMentioned: true,
+      ExplicitlyMentionedBot: true,
     });
   });
 

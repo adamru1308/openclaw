@@ -4,6 +4,7 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
 import type {
   PartialReplyPayload,
+  RequiredVisibleReplyRuntime,
   SourceReplyDeliveryMode,
 } from "../../../auto-reply/get-reply-options.types.js";
 import type { ReplyPayload } from "../../../auto-reply/reply-payload.js";
@@ -134,6 +135,8 @@ export type RunEmbeddedAgentParams = {
   config?: OpenClawConfig;
   skillsSnapshot?: SkillSnapshot;
   prompt: string;
+  /** Request-scoped controller for one bounded, replay-safe visible-reply recovery. */
+  requiredVisibleReply?: RequiredVisibleReplyRuntime;
   /** User-visible prompt body to submit and persist; runtime context travels separately. */
   transcriptPrompt?: string;
   currentInboundEventKind?: InboundEventKind;

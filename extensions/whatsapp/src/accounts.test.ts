@@ -95,6 +95,32 @@ describe("resolveWhatsAppAuthDir", () => {
     expect(resolved.debounceMs).toBe(250);
   });
 
+  it("resolves account-scoped direct-mention fallback canaries", () => {
+    const resolved = resolveWhatsAppAccount({
+      cfg: {
+        channels: {
+          whatsapp: {
+            directMentionFallbackByGroup: {
+              "*": "static",
+            },
+            accounts: {
+              work: {
+                directMentionFallbackByGroup: {
+                  "123@g.us": "retry",
+                },
+              },
+            },
+          },
+        },
+      } as Parameters<typeof resolveWhatsAppAccount>[0]["cfg"],
+      accountId: "work",
+    });
+
+    expect(resolved.directMentionFallbackByGroup).toEqual({
+      "123@g.us": "retry",
+    });
+  });
+
   it("inherits shared defaults from accounts.default for named accounts", () => {
     const resolved = resolveWhatsAppAccount({
       cfg: {

@@ -44,6 +44,10 @@ export function resolveMentionTargets(
   return { normalizedMentions, self };
 }
 
+export function isNativeBotMentionFromTargets(targets: MentionTargets): boolean {
+  return targets.normalizedMentions.some((mention) => identitiesOverlap(targets.self, mention));
+}
+
 export function isBotMentionedFromTargets(
   msg: AdmittedWebInboundMessage,
   mentionCfg: MentionConfig,

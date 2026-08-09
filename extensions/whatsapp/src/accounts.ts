@@ -35,6 +35,7 @@ export type ResolvedWhatsAppAccount = {
   groupAllowFrom?: string[];
   groupPolicy?: GroupPolicy;
   mentionPatterns?: WhatsAppAccountConfig["mentionPatterns"];
+  directMentionFallbackByGroup?: WhatsAppAccountConfig["directMentionFallbackByGroup"];
   dmPolicy?: DmPolicy;
   historyLimit?: number;
   textChunkLimit?: number;
@@ -144,6 +145,7 @@ export function resolveWhatsAppAccount(params: {
     groupAllowFrom: merged.groupAllowFrom,
     groupPolicy: merged.groupPolicy,
     mentionPatterns: merged.mentionPatterns,
+    directMentionFallbackByGroup: merged.directMentionFallbackByGroup,
     historyLimit: merged.historyLimit,
     textChunkLimit: merged.textChunkLimit,
     chunkMode: merged.chunkMode,

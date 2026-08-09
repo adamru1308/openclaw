@@ -1922,7 +1922,7 @@ describe("runReplyAgent Active Memory inline debug", () => {
 });
 
 describe("runReplyAgent claude-cli routing", () => {
-  function createRun() {
+  function createRun(runOverrides: Partial<FollowupRun["run"]> = {}) {
     const typing = createMockTypingController();
     const sessionCtx = {
       Provider: "webchat",
@@ -1955,6 +1955,7 @@ describe("runReplyAgent claude-cli routing", () => {
         },
         timeoutMs: 1_000,
         blockReplyBreak: "message_end",
+        ...runOverrides,
       },
     } as unknown as FollowupRun;
 
@@ -2009,6 +2010,37 @@ describe("runReplyAgent claude-cli routing", () => {
     expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
     expect(runCliAgentMock).toHaveBeenCalledTimes(1);
     expectReplyText(result, "ok");
+  });
+
+  it("degrades required-visible retry to one static clarification without replaying CLI", async () => {
+    runCliAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "NO_REPLY" }],
+      meta: {
+        agentMeta: {
+          provider: "claude-cli",
+          model: "opus-4.5",
+        },
+      },
+    });
+
+    const result = await createRun({
+      sourceReplyDeliveryMode: "message_tool_only",
+      requiredVisibleReply: {
+        policy: {
+          retryInstruction:
+            "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+          fallbackText: "You mentioned me — what do you need?",
+          maxRetries: 1,
+        },
+        retriesAttempted: 0,
+        silenceObserved: false,
+        unsafeObserved: false,
+      },
+    });
+
+    expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(runCliAgentMock).toHaveBeenCalledTimes(1);
+    expectReplyText(result, "You mentioned me — what do you need?");
   });
 
   it("does not leak hook-blocked CLI input in raw trace payloads", async () => {

@@ -4,10 +4,11 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
 import { sanitizeForLog } from "../../../packages/terminal-core/src/ansi.js";
 import { FAST_MODE_AUTO_PROGRESS_KIND, type ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { ThinkLevel } from "../../auto-reply/thinking.js";
-import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
+import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { getRuntimeConfigSnapshot } from "../../config/config.js";
 import { resolveStorePath } from "../../config/sessions.js";
 import { updateSessionEntry } from "../../config/sessions/session-accessor.js";
@@ -224,6 +225,7 @@ import {
 } from "./run/incomplete-turn.js";
 import type { RunEmbeddedAgentParams } from "./run/params.js";
 import { buildEmbeddedRunPayloads } from "./run/payloads.js";
+import { REQUIRED_VISIBLE_REPLY_REVISION_REASON } from "./run/required-visible-reply.js";
 import { handleRetryLimitExhaustion } from "./run/retry-limit.js";
 import {
   buildBeforeModelResolveAttachments,
@@ -554,6 +556,25 @@ function buildHandledReplyPayloads(reply?: ReplyPayload) {
       isReasoning: normalized.isReasoning,
     },
   ];
+}
+
+function hasVisibleAssistantReplyPayload(payloads: readonly ReplyPayload[] | undefined): boolean {
+  return (payloads ?? []).some((payload) => {
+    if (
+      payload.isError ||
+      payload.isReasoning ||
+      payload.isStatusNotice ||
+      payload.isCompactionNotice ||
+      payload.isFallbackNotice
+    ) {
+      return false;
+    }
+    const text = payload.text?.trim();
+    if (text && !isSilentReplyText(text, SILENT_REPLY_TOKEN)) {
+      return true;
+    }
+    return hasOutboundReplyContent({ ...payload, text: undefined }, { trimText: true });
+  });
 }
 
 function resolveInitialEmbeddedRunModel(params: {
@@ -2212,6 +2233,7 @@ async function runEmbeddedAgentInternal(
             suppressNextUserMessagePersistence,
             beforeAgentFinalizeRevisionAttempts,
             maxBeforeAgentFinalizeRevisions: MAX_BEFORE_AGENT_FINALIZE_REVISIONS,
+            requiredVisibleReply: params.requiredVisibleReply,
             suppressTranscriptOnlyAssistantPersistence:
               params.suppressTranscriptOnlyAssistantPersistence,
             suppressAssistantErrorPersistence: params.suppressAssistantErrorPersistence,
@@ -2248,6 +2270,10 @@ async function runEmbeddedAgentInternal(
             lastAssistant: sessionLastAssistant,
             currentAttemptAssistant,
           } = attempt;
+          const requiredVisibleReply = params.requiredVisibleReply;
+          const requiredVisibleReplyGenerationBudgetConsumed =
+            requiredVisibleReply?.silenceObserved === true &&
+            attempt.beforeAgentFinalizeRevisionReason !== REQUIRED_VISIBLE_REPLY_REVISION_REASON;
           const setTerminalLifecycleMeta: NonNullable<typeof attempt.setTerminalLifecycleMeta> = (
             meta,
           ) => {
@@ -2284,7 +2310,7 @@ async function runEmbeddedAgentInternal(
             completedModelProgress: hasCompletedModelProgressForIdleBreaker(attempt),
             outputTokens: attemptUsage?.output,
           });
-          if (breakerStep.tripped) {
+          if (breakerStep.tripped && !requiredVisibleReplyGenerationBudgetConsumed) {
             const breakerMessage =
               `Idle-timeout cost-runaway breaker tripped: ` +
               `${breakerStep.consecutive} consecutive idle timeouts ` +
@@ -2386,7 +2412,7 @@ async function runEmbeddedAgentInternal(
             !attempt.lastToolError &&
             (attempt.toolMetas?.length ?? 0) === 0 &&
             (attempt.assistantTexts?.length ?? 0) === 0;
-          if (preflightRecovery?.handled) {
+          if (preflightRecovery?.handled && !requiredVisibleReplyGenerationBudgetConsumed) {
             const retryingFromTranscript = preflightRecovery.source === "mid-turn";
             log.info(
               `[context-overflow-precheck] early recovery route=${preflightRecovery.route} ` +
@@ -2409,7 +2435,11 @@ async function runEmbeddedAgentInternal(
             currentAuthProfileId: preferredProfileId,
             currentAuthProfileIdSource: params.authProfileIdSource,
           });
-          if (requestedSelection && canRestartForLiveSwitch) {
+          if (
+            requestedSelection &&
+            canRestartForLiveSwitch &&
+            !requiredVisibleReplyGenerationBudgetConsumed
+          ) {
             await clearLiveModelSwitchPending({
               cfg: params.config,
               sessionKey: resolvedSessionKey,
@@ -2423,7 +2453,12 @@ async function runEmbeddedAgentInternal(
           // ── Timeout-triggered compaction ──────────────────────────────────
           // When the LLM times out with high context usage, compact before
           // retrying to break the death spiral of repeated timeouts.
-          if (timedOut && !timedOutDuringCompaction && !timedOutDuringToolExecution) {
+          if (
+            timedOut &&
+            !timedOutDuringCompaction &&
+            !timedOutDuringToolExecution &&
+            !requiredVisibleReplyGenerationBudgetConsumed
+          ) {
             // Only consider prompt-side tokens here. API totals include output
             // tokens, which can make a long generation look like high context
             // pressure even when the prompt itself was small.
@@ -2561,26 +2596,27 @@ async function runEmbeddedAgentInternal(
             }
           }
 
-          const contextOverflowError = !aborted
-            ? (() => {
-                if (promptError) {
-                  const errorText = formatErrorMessage(promptError);
-                  if (isLikelyContextOverflowError(errorText)) {
-                    return { text: errorText, source: "promptError" as const };
+          const contextOverflowError =
+            !aborted && !requiredVisibleReplyGenerationBudgetConsumed
+              ? (() => {
+                  if (promptError) {
+                    const errorText = formatErrorMessage(promptError);
+                    if (isLikelyContextOverflowError(errorText)) {
+                      return { text: errorText, source: "promptError" as const };
+                    }
+                    // Prompt submission failed with a non-overflow error. Do not
+                    // inspect prior assistant errors from history for this attempt.
+                    return null;
                   }
-                  // Prompt submission failed with a non-overflow error. Do not
-                  // inspect prior assistant errors from history for this attempt.
+                  if (assistantErrorText && isLikelyContextOverflowError(assistantErrorText)) {
+                    return {
+                      text: assistantErrorText,
+                      source: "assistantError" as const,
+                    };
+                  }
                   return null;
-                }
-                if (assistantErrorText && isLikelyContextOverflowError(assistantErrorText)) {
-                  return {
-                    text: assistantErrorText,
-                    source: "assistantError" as const,
-                  };
-                }
-                return null;
-              })()
-            : null;
+                })()
+              : null;
 
           if (contextOverflowError) {
             const overflowDiagId = createCompactionDiagId();
@@ -2918,7 +2954,11 @@ async function runEmbeddedAgentInternal(
             };
           }
 
-          if (promptErrorSource === "hook:before_agent_run" && !aborted) {
+          if (
+            promptErrorSource === "hook:before_agent_run" &&
+            !aborted &&
+            !requiredVisibleReplyGenerationBudgetConsumed
+          ) {
             const errorText = formatErrorMessage(promptError);
             const replayInvalid = resolveReplayInvalidForAttempt();
             setTerminalLifecycleMeta({
@@ -2955,7 +2995,12 @@ async function runEmbeddedAgentInternal(
             attempt.codexAppServerFailure && attempt.promptTimeoutOutcome,
           );
           let shouldSurfaceCodexCompletionTimeout = false;
-          if (promptError && promptErrorSource !== "compaction" && attempt.codexAppServerFailure) {
+          if (
+            promptError &&
+            promptErrorSource !== "compaction" &&
+            attempt.codexAppServerFailure &&
+            !requiredVisibleReplyGenerationBudgetConsumed
+          ) {
             // Retry replay-safe Codex app-server failures.
             const codexAppServerRecoveryRetry = resolveCodexAppServerRecoveryRetry({
               attempt,
@@ -2988,6 +3033,7 @@ async function runEmbeddedAgentInternal(
           if (
             promptError &&
             !aborted &&
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             promptErrorSource !== "compaction" &&
             !hasRecoverableCodexAppServerTimeoutOutcome &&
             !shouldSurfaceCodexCompletionTimeout
@@ -3259,7 +3305,7 @@ async function runEmbeddedAgentInternal(
             message: assistantForFailover?.errorMessage,
             attempted: attemptedThinking,
           });
-          if (fallbackThinking && !aborted) {
+          if (fallbackThinking && !aborted && !requiredVisibleReplyGenerationBudgetConsumed) {
             log.warn(
               `unsupported thinking level for ${provider}/${modelId}; retrying with ${fallbackThinking}`,
             );
@@ -3315,6 +3361,7 @@ async function runEmbeddedAgentInternal(
             !aborted &&
             !promptError &&
             !timedOut &&
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             silentErrorRetryReason &&
             shouldRetrySilentErrorAssistantTurn({ attempt, assistant: assistantForFailover }) &&
             emptyErrorRetries < MAX_EMPTY_ERROR_RETRIES
@@ -3349,6 +3396,7 @@ async function runEmbeddedAgentInternal(
 
           if (
             authFailure &&
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             (await maybeRefreshRuntimeAuthForAuthError(
               assistantForFailover?.errorMessage ?? "",
               runtimeAuthRetry,
@@ -3391,52 +3439,55 @@ async function runEmbeddedAgentInternal(
             harnessOwnsTransport: pluginHarnessOwnsTransport,
             profileRotated: false,
           });
-          const assistantFailoverOutcome = await handleAssistantFailover({
-            initialDecision: assistantFailoverDecision,
-            aborted,
-            externalAbort,
-            fallbackConfigured,
-            failoverFailure,
-            failoverReason: assistantFailoverReason,
-            timedOut,
-            idleTimedOut,
-            timedOutDuringCompaction,
-            timedOutDuringToolExecution,
-            allowSameModelIdleTimeoutRetry:
-              timedOut &&
-              idleTimedOut &&
-              !timedOutDuringCompaction &&
-              !fallbackConfigured &&
-              canRestartForLiveSwitch &&
-              sameModelIdleTimeoutRetries < MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES,
-            allowSameModelRateLimitRetry: rateLimitProfileRotations < rateLimitProfileRotationLimit,
-            assistantProfileFailureReason,
-            lastProfileId,
-            modelId,
-            provider,
-            activeErrorContext,
-            lastAssistant: assistantForFailover,
-            config: params.config,
-            sessionKey: params.sessionKey ?? params.sessionId,
-            authFailure,
-            rateLimitFailure,
-            billingFailure,
-            authMode: lastProfileId
-              ? attemptAuthProfileStore.profiles?.[lastProfileId]?.type
-              : undefined,
-            cloudCodeAssistFormatError,
-            isProbeSession,
-            overloadProfileRotations,
-            overloadProfileRotationLimit,
-            previousRetryFailoverReason: lastRetryFailoverReason,
-            logAssistantFailoverDecision,
-            warn: (message) => log.warn(message),
-            maybeMarkAuthProfileFailure,
-            maybeEscalateRateLimitProfileFallback,
-            maybeRetrySameModelRateLimit,
-            maybeBackoffBeforeOverloadFailover,
-            advanceAuthProfile: advanceAttemptAuthProfile,
-          });
+          const assistantFailoverOutcome = requiredVisibleReplyGenerationBudgetConsumed
+            ? ({ action: "continue_normal", overloadProfileRotations } as const)
+            : await handleAssistantFailover({
+                initialDecision: assistantFailoverDecision,
+                aborted,
+                externalAbort,
+                fallbackConfigured,
+                failoverFailure,
+                failoverReason: assistantFailoverReason,
+                timedOut,
+                idleTimedOut,
+                timedOutDuringCompaction,
+                timedOutDuringToolExecution,
+                allowSameModelIdleTimeoutRetry:
+                  timedOut &&
+                  idleTimedOut &&
+                  !timedOutDuringCompaction &&
+                  !fallbackConfigured &&
+                  canRestartForLiveSwitch &&
+                  sameModelIdleTimeoutRetries < MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES,
+                allowSameModelRateLimitRetry:
+                  rateLimitProfileRotations < rateLimitProfileRotationLimit,
+                assistantProfileFailureReason,
+                lastProfileId,
+                modelId,
+                provider,
+                activeErrorContext,
+                lastAssistant: assistantForFailover,
+                config: params.config,
+                sessionKey: params.sessionKey ?? params.sessionId,
+                authFailure,
+                rateLimitFailure,
+                billingFailure,
+                authMode: lastProfileId
+                  ? attemptAuthProfileStore.profiles?.[lastProfileId]?.type
+                  : undefined,
+                cloudCodeAssistFormatError,
+                isProbeSession,
+                overloadProfileRotations,
+                overloadProfileRotationLimit,
+                previousRetryFailoverReason: lastRetryFailoverReason,
+                logAssistantFailoverDecision,
+                warn: (message) => log.warn(message),
+                maybeMarkAuthProfileFailure,
+                maybeEscalateRateLimitProfileFallback,
+                maybeRetrySameModelRateLimit,
+                maybeBackoffBeforeOverloadFailover,
+                advanceAuthProfile: advanceAttemptAuthProfile,
+              });
           overloadProfileRotations = assistantFailoverOutcome.overloadProfileRotations;
           if (assistantFailoverOutcome.action === "retry") {
             const retryTraceResult =
@@ -3596,6 +3647,22 @@ async function runEmbeddedAgentInternal(
               payloadAlreadyContainsRecoveredFinalAssistant ||
               recoveredFinalAssistantPayloadsAfterPromptTimeout?.length,
             );
+          const requiredVisibleReplyRetryNeedsTerminalFallback =
+            requiredVisibleReplyGenerationBudgetConsumed &&
+            !externalAbort &&
+            requiredVisibleReply?.unsafeObserved !== true &&
+            !accumulatedReplayState.hadPotentialSideEffects &&
+            !hasVisibleAssistantReplyPayload(
+              recoveredFinalAssistantPayloadsAfterPromptTimeout ?? payloadsWithToolMedia,
+            );
+          const requiredVisibleReplyFallbackSafe = Boolean(
+            requiredVisibleReplyRetryNeedsTerminalFallback &&
+            (aborted ||
+              timedOut ||
+              promptError ||
+              currentAttemptAssistant?.stopReason === "error" ||
+              sessionLastAssistant?.stopReason === "error"),
+          );
           const hasPartialAssistantTextAfterPromptTimeout =
             timedOutDuringPrompt &&
             (attempt.assistantTexts ?? []).some((text) => text.trim().length > 0) &&
@@ -3618,6 +3685,7 @@ async function runEmbeddedAgentInternal(
           // partial assistant fragment. Emit an explicit timeout error instead,
           // preserving any tool payloads that succeeded before the timeout.
           if (
+            !requiredVisibleReplyRetryNeedsTerminalFallback &&
             timedOutDuringPrompt &&
             !hasSuccessfulFinalAssistantAfterPromptTimeout &&
             (shouldSurfaceCodexCompletionTimeout || !hasMessagingToolDeliveryEvidence(attempt))
@@ -3720,6 +3788,26 @@ async function runEmbeddedAgentInternal(
             timedOut,
             attempt,
           });
+          if (
+            requiredVisibleReply &&
+            attempt.beforeAgentFinalizeRevisionReason === REQUIRED_VISIBLE_REPLY_REVISION_REASON
+          ) {
+            requiredVisibleReply.silenceObserved = true;
+            if (requiredVisibleReply.retriesAttempted < requiredVisibleReply.policy.maxRetries) {
+              requiredVisibleReply.retriesAttempted += 1;
+            }
+            nextAttemptPromptOverride = requiredVisibleReply.policy.retryInstruction;
+            suppressNextUserMessagePersistence = true;
+            reasoningOnlyRetryInstruction = null;
+            emptyResponseRetryInstruction = null;
+            compactionContinuationRetryInstruction = null;
+            log.warn(
+              `required visible reply ended silently before finalization: runId=${params.runId} sessionId=${params.sessionId} ` +
+                `provider=${activeErrorContext.provider}/${activeErrorContext.model} — retrying ` +
+                `${requiredVisibleReply.retriesAttempted}/${requiredVisibleReply.policy.maxRetries}`,
+            );
+            continue;
+          }
           const nextReasoningOnlyRetryInstruction = emptyAssistantReplyIsSilent
             ? null
             : resolveReasoningOnlyRetryInstruction({
@@ -3744,6 +3832,7 @@ async function runEmbeddedAgentInternal(
                 attempt,
               });
           if (
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             nextReasoningOnlyRetryInstruction &&
             reasoningOnlyRetryAttempts < maxReasoningOnlyRetryAttempts
           ) {
@@ -3760,6 +3849,7 @@ async function runEmbeddedAgentInternal(
             nextReasoningOnlyRetryInstruction &&
             reasoningOnlyRetryAttempts >= maxReasoningOnlyRetryAttempts;
           if (
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             !emptyAssistantReplyIsSilent &&
             shouldRetryMissingAssistantTurn({
               payloadCount,
@@ -3778,6 +3868,7 @@ async function runEmbeddedAgentInternal(
             continue;
           }
           if (
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             !nextReasoningOnlyRetryInstruction &&
             nextEmptyResponseRetryInstruction &&
             emptyResponseRetryAttempts < maxEmptyResponseRetryAttempts
@@ -3791,15 +3882,16 @@ async function runEmbeddedAgentInternal(
             );
             continue;
           }
-          const incompleteTurnText = emptyAssistantReplyIsSilent
-            ? null
-            : resolveIncompleteTurnPayloadText({
-                payloadCount,
-                aborted,
-                externalAbort,
-                timedOut,
-                attempt,
-              });
+          const incompleteTurnText =
+            requiredVisibleReplyRetryNeedsTerminalFallback || emptyAssistantReplyIsSilent
+              ? null
+              : resolveIncompleteTurnPayloadText({
+                  payloadCount,
+                  aborted,
+                  externalAbort,
+                  timedOut,
+                  attempt,
+                });
           const incompleteTurnFallbackSafe = Boolean(
             incompleteTurnText &&
             !aborted &&
@@ -3813,6 +3905,7 @@ async function runEmbeddedAgentInternal(
             ? readAttemptTerminalToolPresentation()
             : undefined;
           if (
+            !requiredVisibleReplyGenerationBudgetConsumed &&
             !emptyAssistantReplyIsSilent &&
             attemptCompactionCount > 0 &&
             payloadCount === 0 &&
@@ -3836,13 +3929,21 @@ async function runEmbeddedAgentInternal(
             continue;
           }
           compactionContinuationRetryInstruction = null;
-          if (reasoningOnlyRetriesExhausted && !finalAssistantVisibleText) {
+          if (
+            !requiredVisibleReplyRetryNeedsTerminalFallback &&
+            reasoningOnlyRetriesExhausted &&
+            !finalAssistantVisibleText
+          ) {
             log.warn(
               `reasoning-only retries exhausted: runId=${params.runId} sessionId=${params.sessionId} ` +
                 `provider=${activeErrorContext.provider}/${activeErrorContext.model} attempts=${reasoningOnlyRetryAttempts}/${maxReasoningOnlyRetryAttempts} — surfacing incomplete-turn error`,
             );
           }
-          if (reasoningOnlyRetriesExhausted && !finalAssistantVisibleText) {
+          if (
+            !requiredVisibleReplyRetryNeedsTerminalFallback &&
+            reasoningOnlyRetriesExhausted &&
+            !finalAssistantVisibleText
+          ) {
             const incompletePayloadText = terminalToolPresentation
               ? terminalToolPresentation.concat(
                   "\n\n",
@@ -4008,7 +4109,11 @@ async function runEmbeddedAgentInternal(
             !attempt.clientToolCalls &&
             !attempt.yieldDetected &&
             !emptyAssistantReplyIsSilent;
-          if (beforeAgentFinalizeRevisionReason && shouldHonorBeforeAgentFinalizeRevision) {
+          if (
+            beforeAgentFinalizeRevisionReason &&
+            shouldHonorBeforeAgentFinalizeRevision &&
+            !requiredVisibleReplyGenerationBudgetConsumed
+          ) {
             beforeAgentFinalizeRevisionAttempts += 1;
             nextAttemptPromptOverride = buildBeforeAgentFinalizeRetryPrompt(
               beforeAgentFinalizeRevisionReason,
@@ -4028,7 +4133,7 @@ async function runEmbeddedAgentInternal(
           log.debug(
             `embedded run done: runId=${params.runId} sessionId=${params.sessionId} durationMs=${Date.now() - started} aborted=${aborted}`,
           );
-          if (lastProfileId) {
+          if (lastProfileId && !requiredVisibleReplyRetryNeedsTerminalFallback) {
             await markAuthProfileSuccess({
               store: profileFailureStore,
               provider: resolveAuthProfileStateProvider(
@@ -4055,7 +4160,9 @@ async function runEmbeddedAgentInternal(
             : attempt.yieldDetected
               ? "end_turn"
               : (sessionLastAssistant?.stopReason as string | undefined);
-          const terminalPayloads = emptyAssistantReplyIsSilent
+          const terminalReplyIsSilent =
+            requiredVisibleReplyRetryNeedsTerminalFallback || emptyAssistantReplyIsSilent;
+          const terminalPayloads = terminalReplyIsSilent
             ? [{ text: SILENT_REPLY_TOKEN }]
             : payloadsForTerminalPath;
           setTerminalLifecycleMeta({
@@ -4081,8 +4188,9 @@ async function runEmbeddedAgentInternal(
               livenessState,
               agentHarnessResultClassification: attempt.agentHarnessResultClassification,
               ...(attempt.yieldDetected ? { yielded: true } : {}),
-              ...(emptyAssistantReplyIsSilent
-                ? { terminalReplyKind: "silent-empty" as const }
+              ...(terminalReplyIsSilent ? { terminalReplyKind: "silent-empty" as const } : {}),
+              ...(requiredVisibleReplyFallbackSafe
+                ? { requiredVisibleReplyFallbackSafe: true }
                 : {}),
               // Handle client tool calls (OpenResponses hosted tools)
               // Propagate the LLM stop reason so callers (lifecycle events,

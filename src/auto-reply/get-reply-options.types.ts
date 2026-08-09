@@ -1,8 +1,8 @@
+import type { FastMode } from "@openclaw/normalization-core/string-coerce";
 /** Public option types for reply generation callbacks, streaming, and delivery policy. */
 import type { ImageContent } from "../llm/types.js";
 import type { PromptImageOrderEntry } from "../media/prompt-image-order.js";
 import type { UserTurnTranscriptRecorder } from "../sessions/user-turn-transcript.types.js";
-import type { FastMode } from "@openclaw/normalization-core/string-coerce";
 import type { ReplyPayload } from "./reply-payload.js";
 import type { TypingController } from "./reply/typing.js";
 
@@ -35,6 +35,25 @@ export type ReplyThreadingPolicy = {
 };
 
 export type SourceReplyDeliveryMode = "automatic" | "message_tool_only";
+
+/** Bounded recovery policy for a turn that must produce a visible source reply. */
+export type RequiredVisibleReplyPolicy = {
+  /** Hidden same-session continuation instruction used after safe silence. */
+  retryInstruction: string;
+  /** Deterministic clarification emitted when safe silence remains unresolved. */
+  fallbackText: string;
+  /** Recovery is intentionally capped at one retry to prevent duplicate work. */
+  maxRetries: 0 | 1;
+};
+
+/** Request-scoped mutable state shared across all model fallback candidates. */
+export type RequiredVisibleReplyRuntime = {
+  policy: RequiredVisibleReplyPolicy;
+  retriesAttempted: number;
+  silenceObserved: boolean;
+  /** Set when tools, delivery, or deferred work make an automatic fallback unsafe. */
+  unsafeObserved?: boolean;
+};
 
 /** Correlates queued reply ownership transfer with later delivery drains. */
 export type QueuedReplyDeliveryCorrelation = {
@@ -220,6 +239,8 @@ export type GetReplyOptions = {
   queuedDeliveryCorrelations?: QueuedReplyDeliveryCorrelation[];
   /** Tracks ownership transfer when this turn later drains as a queued followup. */
   queuedFollowupLifecycle?: QueuedReplyLifecycle;
+  /** Recover one replay-safe silent turn, then emit a deterministic visible clarification. */
+  requiredVisibleReply?: RequiredVisibleReplyPolicy;
   /** Allow channel-owned progress UI while final/source reply delivery remains message-tool-only. */
   allowProgressCallbacksWhenSourceDeliverySuppressed?: boolean;
   /** Called when a suppressed source reply mode observes visible delivery through another path. */
