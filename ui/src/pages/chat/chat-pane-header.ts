@@ -12,7 +12,10 @@ import type { GatewaySessionRow } from "../../api/types.ts";
 import { hasOperatorAdminAccess, hasOperatorWriteAccess } from "../../app/operator-access.ts";
 import { icons } from "../../components/icons.ts";
 import { listSessionCreators } from "../../components/session-owner-chip.ts";
-import { isCloudWorkerPlacementState } from "../../components/session-row-badges.ts";
+import {
+  isCloudWorkerPlacementState,
+  isStoppableCloudWorkerPlacement,
+} from "../../components/session-row-badges.ts";
 import { hasSessionPresenceViewers } from "../../components/viewer-facepile.ts";
 import { t } from "../../i18n/index.ts";
 import { copyToClipboard } from "../../lib/clipboard.ts";
@@ -141,6 +144,23 @@ export abstract class ChatPaneHeader extends ChatPaneContext {
         : renameAccess.allowed
           ? undefined
           : renameAccess.reason;
+    const placementReclaimAccess = readSessionMethodAccess(this.context.gateway.snapshot, {
+      method: "sessions.reclaim",
+      requiredScope: "operator.admin",
+    });
+    const placementReclaimDisabledReason = this.headerPlacementReclaiming
+      ? t("common.loading")
+      : row?.hasActiveRun === true
+        ? t("chat.sessionHeader.placement.activeRun")
+        : !isStoppableCloudWorkerPlacement(row?.placement)
+          ? t("chat.sessionHeader.placement.unavailable")
+          : placementReclaimAccess.allowed
+            ? undefined
+            : placementReclaimAccess.reason;
+    const placementGateway =
+      this.gatewaysSnapshot?.gateways.find(
+        (gateway) => gateway.id === this.gatewaysSnapshot?.currentId,
+      )?.name ?? t("chat.sessionHeader.placement.gateway");
     return renderChatPaneHeader({
       paneId: this.paneId,
       narrow: this.narrow,
@@ -250,6 +270,8 @@ export abstract class ChatPaneHeader extends ChatPaneContext {
               row && void this.setSessionMember(row, identityId, member),
           })
         : nothing,
+      placementGateway,
+      placementReclaimDisabledReason,
       nativeGateways: this.nativeGateways,
       gatewaysSnapshot: this.gatewaysSnapshot,
       onboarding: this.onboarding,
@@ -269,6 +291,7 @@ export abstract class ChatPaneHeader extends ChatPaneContext {
           this.handleHeaderMenuAction(action, row, workspace.root, branch);
         }
       },
+      onPlacementReclaim: () => row && void this.reclaimHeaderPlacement(row),
       onBranchSelect: (leafEntryId) => {
         const access = readChatSessionActionAccess(
           this.context.gateway.snapshot,
@@ -309,6 +332,53 @@ export abstract class ChatPaneHeader extends ChatPaneContext {
       }
     } catch {
       // Optional label refinement. Generic file-manager copy remains correct.
+    }
+  }
+
+  protected async reclaimHeaderPlacement(row: GatewaySessionRow): Promise<void> {
+    const client = this.connectedClient;
+    if (
+      !client ||
+      this.headerPlacementReclaiming ||
+      row.hasActiveRun === true ||
+      !isStoppableCloudWorkerPlacement(row.placement)
+    ) {
+      return;
+    }
+    const access = readSessionMethodAccess(this.context.gateway.snapshot, {
+      method: "sessions.reclaim",
+      requiredScope: "operator.admin",
+    });
+    if (!access.allowed) {
+      this.publishHeaderError(access.reason);
+      return;
+    }
+    const gateway =
+      this.gatewaysSnapshot?.gateways.find(
+        (candidate) => candidate.id === this.gatewaysSnapshot?.currentId,
+      )?.name ?? t("chat.sessionHeader.placement.gateway");
+    if (!window.confirm(t("chat.sessionHeader.placement.confirm", { gateway }))) {
+      return;
+    }
+    const generation = this.connectionGeneration;
+    const agentId = parseAgentSessionKey(row.key)?.agentId;
+    this.headerPlacementReclaiming = true;
+    try {
+      await client.request(
+        "sessions.reclaim",
+        { key: row.key, ...(agentId ? { agentId } : {}) },
+        { timeoutMs: 10 * 60_000 },
+      );
+      if (this.connectedClient === client && this.connectionGeneration === generation) {
+        await this.context.sessions.refreshReplacement(agentId);
+      }
+    } catch (error) {
+      if (this.connectedClient === client && this.connectionGeneration === generation) {
+        this.publishHeaderError(error);
+      }
+    } finally {
+      this.headerPlacementReclaiming = false;
+      this.requestUpdate();
     }
   }
 

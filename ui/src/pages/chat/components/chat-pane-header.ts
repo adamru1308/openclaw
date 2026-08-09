@@ -52,6 +52,9 @@ type ChatPaneHeaderProps = {
   presence?: TemplateResult | typeof nothing;
   faceControl?: TemplateResult | typeof nothing;
   sharingControl?: TemplateResult | typeof nothing;
+  placementPlace?: string;
+  placementGateway?: string;
+  placementReclaimDisabledReason?: string;
   nativeGateways?: NativeGatewaysCapability | null;
   gatewaysSnapshot?: NativeGatewaysSnapshot | null;
   onboarding?: boolean;
@@ -61,6 +64,7 @@ type ChatPaneHeaderProps = {
   onCancelRename: () => void;
   onMenuOpenChange: (open: boolean) => void;
   onMenuAction: (action: ChatPaneHeaderAction) => void;
+  onPlacementReclaim?: () => void;
   onBranchSelect: (leafEntryId: string) => void;
   onOpenSplitView?: () => void;
   onSplitDown?: (paneId: string) => void;
@@ -228,7 +232,11 @@ function renderGatewayPicker(props: ChatPaneHeaderProps) {
 export function renderChatPaneHeader(props: ChatPaneHeaderProps) {
   const placementState = props.session?.placement?.state;
   const cloud = isCloudWorkerPlacementState(placementState);
-  const cloudLabel = cloud ? t("sessionsView.cloudWorkerPlacement", { state: placementState }) : "";
+  const placementPlace = props.placementPlace ?? t("chat.sessionHeader.placement.cloud");
+  const placementGateway = props.placementGateway ?? t("chat.sessionHeader.placement.gateway");
+  const placementAge = cloud
+    ? formatRelativeTimestamp(props.session?.placement?.stateChangedAtMs, { fallback: "" })
+    : "";
   const copyPathLabel =
     props.copiedAction === "copy-path"
       ? t("chat.sessionHeader.copied")
@@ -260,15 +268,6 @@ export function renderChatPaneHeader(props: ChatPaneHeaderProps) {
               ${icons.menu}
             </button>
           </openclaw-tooltip>`
-        : nothing}
-      ${cloud
-        ? html`<span
-            class="chat-pane__cloud"
-            role="img"
-            aria-label=${cloudLabel}
-            title=${cloudLabel}
-            >${icons.globe}</span
-          >`
         : nothing}
       ${props.session?.incognito
         ? html`<span
@@ -318,6 +317,35 @@ export function renderChatPaneHeader(props: ChatPaneHeaderProps) {
         "header",
         "created",
       )}
+      ${cloud
+        ? html`
+            <wa-dropdown class="chat-pane__placement-menu" placement="bottom-start">
+              <button
+                slot="trigger"
+                class="chat-pane__placement-chip"
+                type="button"
+                aria-label=${t("chat.sessionHeader.placement.onPlace", {
+                  place: placementPlace,
+                })}
+              >
+                ${t("chat.sessionHeader.placement.onPlace", { place: placementPlace })}
+              </button>
+              <div class="chat-pane__placement-state">
+                ${placementState}${placementAge ? ` · ${placementAge}` : ""}
+              </div>
+              <wa-dropdown-item
+                class="chat-pane__placement-reclaim"
+                ?disabled=${Boolean(props.placementReclaimDisabledReason)}
+                title=${props.placementReclaimDisabledReason ?? nothing}
+                @click=${() =>
+                  !props.placementReclaimDisabledReason && props.onPlacementReclaim?.()}
+              >
+                ${t("chat.sessionHeader.placement.bringHome", { gateway: placementGateway })}
+              </wa-dropdown-item>
+              <div class="chat-pane__placement-note">${t("chat.sessionHeader.placement.note")}</div>
+            </wa-dropdown>
+          `
+        : nothing}
       ${!props.catalog && props.workspaceLabel
         ? html`
             <wa-dropdown

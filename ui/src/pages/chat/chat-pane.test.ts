@@ -199,6 +199,49 @@ describe("chat pane header state", () => {
     expect(copy).toHaveBeenNthCalledWith(2, "feature/header");
   });
 
+  it("reclaims an active placement through the existing sessions.reclaim flow", async () => {
+    vi.stubGlobal(
+      "confirm",
+      vi.fn(() => true),
+    );
+    const request = vi.fn(async () => ({ ok: true }));
+    const refreshReplacement = vi.fn(async () => undefined);
+    const { pane } = createTestChatPane({
+      client: { request } as unknown as GatewayBrowserClient,
+      sessions: { refreshReplacement } as unknown as SessionCapability,
+    });
+    pane.context.gateway.snapshot.hello = {
+      features: { methods: ["sessions.reclaim"] },
+      auth: { role: "operator", scopes: ["operator.admin"] },
+    } as never;
+    const session = {
+      key: "agent:main:cloud",
+      kind: "direct",
+      updatedAt: 0,
+      placement: {
+        state: "active",
+        generation: 1,
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        stateChangedAtMs: 1,
+        environmentId: "worker:one",
+        activeOwnerEpoch: 1,
+        workerBundleHash: "a".repeat(64),
+        workspaceBaseManifestRef: "base-manifest",
+        remoteWorkspaceDir: "/worker/repo",
+      },
+    } satisfies GatewaySessionRow;
+
+    await pane.reclaimHeaderPlacement(session);
+
+    expect(request).toHaveBeenCalledWith(
+      "sessions.reclaim",
+      { key: session.key, agentId: "main" },
+      { timeoutMs: 10 * 60_000 },
+    );
+    expect(refreshReplacement).toHaveBeenCalledWith("main");
+  });
+
   it.each(["copy-path", "copy-branch"] as const)(
     "surfaces a rejected workspace %s clipboard action",
     async (action) => {
