@@ -242,7 +242,9 @@ suite.define(() => {
         methodResponses: {
           "environments.list": {
             environments: [],
-            profiles: [{ id: "aws", providerId: "crabbox" }],
+            profiles: [
+              { id: "aws", providerId: "crabbox", trust: "disposable", sessionHost: true },
+            ],
           },
           "fs.listDir": { path: WORKSPACE, home: "/home/peter", entries: [] },
           "worktrees.branches": branchList(),

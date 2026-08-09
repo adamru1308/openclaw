@@ -29,6 +29,16 @@ export type DraftNode = {
 export type DraftCloudProfile = {
   id: string;
   providerId: string;
+  trust: "persistent" | "disposable";
+  sessionHost: boolean;
+};
+
+export type DraftEnvironment = {
+  id: string;
+  type: string;
+  trust: "persistent" | "disposable";
+  sessionHost: boolean;
+  platform?: string;
 };
 
 export type BrowserTarget = { nodeId: string; label: string };
@@ -83,10 +93,56 @@ export function readDraftCloudProfiles(value: unknown): DraftCloudProfile[] {
       if (!raw || typeof raw !== "object") {
         return [];
       }
-      const profile = raw as { id?: unknown; providerId?: unknown };
+      const profile = raw as {
+        id?: unknown;
+        providerId?: unknown;
+        trust?: unknown;
+        sessionHost?: unknown;
+      };
       const id = normalizeOptionalString(profile.id);
       const providerId = normalizeOptionalString(profile.providerId);
-      return id && providerId ? [{ id, providerId }] : [];
+      const trust = profile.trust;
+      return id &&
+        providerId &&
+        (trust === "persistent" || trust === "disposable") &&
+        typeof profile.sessionHost === "boolean"
+        ? [{ id, providerId, trust, sessionHost: profile.sessionHost }]
+        : [];
+    })
+    .toSorted((left, right) => left.id.localeCompare(right.id));
+}
+
+export function readDraftEnvironments(value: unknown): DraftEnvironment[] {
+  return (Array.isArray(value) ? value : [])
+    .flatMap((raw) => {
+      if (!raw || typeof raw !== "object") {
+        return [];
+      }
+      const environment = raw as {
+        id?: unknown;
+        type?: unknown;
+        trust?: unknown;
+        sessionHost?: unknown;
+        platform?: unknown;
+      };
+      const id = normalizeOptionalString(environment.id);
+      const type = normalizeOptionalString(environment.type);
+      const trust = environment.trust;
+      const platform = normalizeOptionalString(environment.platform);
+      return id &&
+        type &&
+        (trust === "persistent" || trust === "disposable") &&
+        typeof environment.sessionHost === "boolean"
+        ? [
+            {
+              id,
+              type,
+              trust,
+              sessionHost: environment.sessionHost,
+              ...(platform ? { platform } : {}),
+            },
+          ]
+        : [];
     })
     .toSorted((left, right) => left.id.localeCompare(right.id));
 }

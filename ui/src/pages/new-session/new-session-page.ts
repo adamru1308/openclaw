@@ -36,7 +36,7 @@ import { NewSessionAttachmentDraft } from "./attachment-draft.ts";
 import * as catalog from "./catalog-target.ts";
 import {
   CLOUD_PROFILE_RETRY_DELAYS_MS,
-  discoverCloudProfiles,
+  discoverPlaceCatalog,
   selectProfiles,
 } from "./cloud-profile-discovery.ts";
 import { PendingCloudRecoveryState, resolveScope } from "./cloud-recovery-state.ts";
@@ -55,6 +55,7 @@ import {
 import {
   type BrowserTarget,
   type DraftCloudProfile,
+  type DraftEnvironment,
   type DraftNode,
   type DraftRepositoryState,
   readDraftNodes,
@@ -92,6 +93,7 @@ class NewSessionPage extends OpenClawLightDomElement {
   @state() private gatewayName = "";
   @state() private execNode = "";
   @state() private cloudProfiles: DraftCloudProfile[] = [];
+  @state() private environments: DraftEnvironment[] = [];
   @state() private cloudProfilesReady = false;
   @state() private cloudProfileId = "";
   @state() private message = "";
@@ -186,14 +188,16 @@ class NewSessionPage extends OpenClawLightDomElement {
         this.gatewayRecoveryScope,
       ] as const,
     task: ([client, _connectionEpoch, admin]) =>
-      client ? discoverCloudProfiles(client, admin) : initialState,
-    onComplete: (profiles) => {
+      client ? discoverPlaceCatalog(client, admin) : initialState,
+    onComplete: (catalog) => {
       this.resetCloudProfileRetry();
-      this.applyCloudProfiles(profiles);
+      this.environments = catalog.environments;
+      this.applyCloudProfiles(catalog.profiles);
       this.cloudProfilesReady = true;
     },
     onError: () => {
       this.cloudProfiles = [];
+      this.environments = [];
       this.cloudProfilesReady = false;
       this.scheduleCloudProfileRetry();
     },
@@ -231,6 +235,7 @@ class NewSessionPage extends OpenClawLightDomElement {
       return;
     }
     if (this.cloudProfileRetryAttempt >= CLOUD_PROFILE_RETRY_DELAYS_MS.length) {
+      this.environments = [];
       this.applyCloudProfiles([]);
       this.cloudProfilesReady = true;
       return;
@@ -305,6 +310,7 @@ class NewSessionPage extends OpenClawLightDomElement {
     this.nodesHydrated = false;
     this.gatewayName = "";
     this.cloudProfiles = [];
+    this.environments = [];
     this.cloudProfilesReady = false;
     this.resetCloudProfileRetry();
     this.branchesRequestToken += 1;
@@ -1644,6 +1650,7 @@ class NewSessionPage extends OpenClawLightDomElement {
       workspace: this.workspacePath(),
       sessions: this.context?.sessions.state.result?.sessions ?? [],
       execNodes: this.isAdmin() ? execNodes : [],
+      environments: this.isAdmin() ? this.environments : [],
       gatewayName: this.gatewayName,
       cloudProfiles: this.isAdmin() ? cloudProfiles : [],
       cloudProfileId: this.cloudProfileId,
