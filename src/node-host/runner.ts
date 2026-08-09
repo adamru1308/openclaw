@@ -9,6 +9,7 @@ import { startGatewayClientWhenEventLoopReady } from "../gateway/client-start-re
 import {
   GatewayClient,
   GatewayClientRequestError,
+  type GatewayClientCloseInfo,
   type GatewayReconnectPausedInfo,
 } from "../gateway/client.js";
 import { resolveGatewayCredentialsWithSecretInputs } from "../gateway/credentials-secret-inputs.js";
@@ -29,6 +30,7 @@ type NodeHostRunOptions = {
   gatewayPort: number;
   gatewayTls?: boolean;
   gatewayTlsFingerprint?: string;
+  gatewayCandidates?: NodeHostGatewayConfig[];
   gatewayBootstrapToken?: string;
   preferGatewayBootstrapToken?: boolean;
   /** Optional WebSocket context path (e.g. "/openclaw-gw"). */
@@ -66,6 +68,24 @@ function resolveNodeHostGatewayDeviceFamily(platform: NodeJS.Platform): string |
 
 function writeStderrLine(message: string): void {
   process.stderr.write(`${message}\n`);
+}
+
+function formatNodeHostGatewayUrl(gateway: NodeHostGatewayConfig): string {
+  const host = gateway.host ?? "127.0.0.1";
+  const urlHost =
+    host.includes(":") && !(host.startsWith("[") && host.endsWith("]")) ? `[${host}]` : host;
+  const port = gateway.port ?? 18789;
+  const scheme = gateway.tls ? "wss" : "ws";
+  const contextPath = gateway.contextPath
+    ? gateway.contextPath.startsWith("/")
+      ? gateway.contextPath
+      : `/${gateway.contextPath}`
+    : "";
+  return `${scheme}://${urlHost}:${port}${contextPath}`;
+}
+
+function canTryNextGatewayCandidate(info: GatewayClientCloseInfo | undefined): boolean {
+  return info?.phase === "pre-hello" && info.connectRequestSent === false;
 }
 
 const NODE_HOST_EXIT_ON_RECONNECT_PAUSE_CODES: ReadonlySet<string> = new Set([
@@ -200,6 +220,7 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
   const nodeId = config.nodeId;
   const displayName = config.displayName ?? fallbackDisplayName;
   const gateway = config.gateway ?? plannedGateway;
+  const gatewayCandidates = opts.gatewayCandidates?.length ? opts.gatewayCandidates : [gateway];
 
   const cfg = getRuntimeConfig();
   const preparedRuntime = await prepareNodeHostRuntime({
@@ -215,19 +236,13 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
         env: process.env,
       });
 
-  const host = gateway.host ?? "127.0.0.1";
-  const urlHost =
-    host.includes(":") && !(host.startsWith("[") && host.endsWith("]")) ? `[${host}]` : host;
-  const port = gateway.port ?? 18789;
-  const scheme = gateway.tls ? "wss" : "ws";
-  const contextPath = gateway.contextPath
-    ? gateway.contextPath.startsWith("/")
-      ? gateway.contextPath
-      : `/${gateway.contextPath}`
-    : "";
-  const url = `${scheme}://${urlHost}:${port}${contextPath}`;
   let inventory: NodeHostInventory = preparedRuntime.initialInventory;
   let gatewayHelloReceived = false;
+  let currentCandidateIndex = 0;
+  let winnerPersisted = gatewayCandidates.length === 1;
+  let stopping = false;
+  let client: GatewayClient;
+  let activeRuntime: ReturnType<typeof preparedRuntime.start>;
 
   const publishInventory = () => {
     if (!gatewayHelloReceived) {
@@ -239,80 +254,137 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
     void publishNodePluginTools(client, inventory.pluginTools);
   };
 
-  const client = new GatewayClient({
-    url,
-    token: token || undefined,
-    bootstrapToken: opts.gatewayBootstrapToken,
-    preferBootstrapToken: opts.preferGatewayBootstrapToken,
-    password: password || undefined,
-    instanceId: nodeId,
-    clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
-    clientDisplayName: displayName,
-    clientVersion: VERSION,
-    platform: resolveNodeHostGatewayPlatform(process.platform),
-    deviceFamily: resolveNodeHostGatewayDeviceFamily(process.platform),
-    mode: GATEWAY_CLIENT_MODES.NODE,
-    role: "node",
-    scopes: [],
-    // Pair the built-in MCP command family up front. Server inventory is
-    // restart-scoped availability, not a capability upgrade requiring re-pairing.
-    caps: preparedRuntime.manifest.caps,
-    commands: preparedRuntime.manifest.commands,
-    pathEnv: preparedRuntime.manifest.pathEnv,
-    permissions: undefined,
-    deviceIdentity: loadOrCreateDeviceIdentity(),
-    tlsFingerprint: gateway.tlsFingerprint,
-    onEvent: (evt) => {
-      if (evt.event === "node.invoke.cancel") {
-        const payload = coerceNodeInvokeCancelPayload(evt.payload);
-        if (payload) {
-          activeRuntime.cancel(payload.invokeId);
+  const persistWinningGateway = (winningGateway: NodeHostGatewayConfig) => {
+    if (winnerPersisted) {
+      return;
+    }
+    winnerPersisted = true;
+    void configureNodeHost({
+      nodeId,
+      displayName,
+      fallbackDisplayName,
+      gateway: winningGateway,
+      installedAppsSharing: config.installedAppsSharing,
+    }).catch((error) => {
+      writeStderrLine(`node host gateway endpoint persistence failed: ${String(error)}`);
+    });
+  };
+
+  const createGatewayClient = (candidateIndex: number): GatewayClient => {
+    const candidate = gatewayCandidates[candidateIndex] ?? gateway;
+    const url = formatNodeHostGatewayUrl(candidate);
+    let candidateClient: GatewayClient;
+    candidateClient = new GatewayClient({
+      url,
+      token: token || undefined,
+      bootstrapToken: opts.gatewayBootstrapToken,
+      preferBootstrapToken: opts.preferGatewayBootstrapToken,
+      password: password || undefined,
+      instanceId: nodeId,
+      clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
+      clientDisplayName: displayName,
+      clientVersion: VERSION,
+      platform: resolveNodeHostGatewayPlatform(process.platform),
+      deviceFamily: resolveNodeHostGatewayDeviceFamily(process.platform),
+      mode: GATEWAY_CLIENT_MODES.NODE,
+      role: "node",
+      scopes: [],
+      // Pair the built-in MCP command family up front. Server inventory is
+      // restart-scoped availability, not a capability upgrade requiring re-pairing.
+      caps: preparedRuntime.manifest.caps,
+      commands: preparedRuntime.manifest.commands,
+      pathEnv: preparedRuntime.manifest.pathEnv,
+      permissions: undefined,
+      deviceIdentity: loadOrCreateDeviceIdentity(),
+      tlsFingerprint: candidate.tlsFingerprint,
+      onEvent: (evt) => {
+        if (currentCandidateIndex !== candidateIndex) {
+          return;
         }
-        return;
-      }
-      if (evt.event === "node.invoke.input") {
-        const payload = coerceNodeInvokeInputPayload(evt.payload);
-        if (payload) {
-          activeRuntime.handleInput(payload.invokeId, payload.seq, payload.payloadJSON);
+        if (evt.event === "node.invoke.cancel") {
+          const payload = coerceNodeInvokeCancelPayload(evt.payload);
+          if (payload) {
+            activeRuntime.cancel(payload.invokeId);
+          }
+          return;
         }
-        return;
-      }
-      if (evt.event !== "node.invoke.request") {
-        return;
-      }
-      const payload = coerceNodeInvokePayload(evt.payload);
-      if (!payload) {
-        return;
-      }
-      void activeRuntime.invoke(payload);
+        if (evt.event === "node.invoke.input") {
+          const payload = coerceNodeInvokeInputPayload(evt.payload);
+          if (payload) {
+            activeRuntime.handleInput(payload.invokeId, payload.seq, payload.payloadJSON);
+          }
+          return;
+        }
+        if (evt.event !== "node.invoke.request") {
+          return;
+        }
+        const payload = coerceNodeInvokePayload(evt.payload);
+        if (!payload) {
+          return;
+        }
+        void activeRuntime.invoke(payload);
+      },
+      onHelloOk: () => {
+        if (currentCandidateIndex !== candidateIndex) {
+          return;
+        }
+        writeStderrLine(`node host gateway connected: ${url}`);
+        gatewayHelloReceived = true;
+        persistWinningGateway(candidate);
+        publishInventory();
+      },
+      onConnectError: (err) => {
+        if (currentCandidateIndex !== candidateIndex) {
+          return;
+        }
+        // keep retrying (handled by GatewayClient)
+        writeStderrLine(`node host gateway connect failed: ${err.message}`);
+      },
+      onReconnectPaused: (info) => {
+        if (currentCandidateIndex !== candidateIndex) {
+          return;
+        }
+        handleNodeHostReconnectPaused(info, {
+          exit: (code) => {
+            candidateClient.stop();
+            // Terminal auth/version pauses restart under a supervisor; close MCP
+            // subprocesses first so restart loops cannot orphan server processes.
+            void activeRuntime.close().finally(() => process.exit(code));
+          },
+        });
+      },
+      onClose: (code, reason, info) => {
+        if (currentCandidateIndex !== candidateIndex) {
+          return;
+        }
+        gatewayHelloReceived = false;
+        activeRuntime.cancelAll();
+        writeStderrLine(`node host gateway closed (${code}): ${reason}`);
+        const nextCandidateIndex = candidateIndex + 1;
+        if (
+          !stopping &&
+          nextCandidateIndex < gatewayCandidates.length &&
+          canTryNextGatewayCandidate(info)
+        ) {
+          currentCandidateIndex = nextCandidateIndex;
+          candidateClient.stop();
+          queueMicrotask(() => {
+            if (stopping || currentCandidateIndex !== nextCandidateIndex) {
+              return;
+            }
+            client = createGatewayClient(nextCandidateIndex);
+            client.start();
+          });
+        }
+      },
+    });
+    return candidateClient;
+  };
+  client = createGatewayClient(currentCandidateIndex);
+  activeRuntime = preparedRuntime.start({
+    client: {
+      request: (method, params, requestOptions) => client.request(method, params, requestOptions),
     },
-    onHelloOk: () => {
-      writeStderrLine(`node host gateway connected: ${url}`);
-      gatewayHelloReceived = true;
-      publishInventory();
-    },
-    onConnectError: (err) => {
-      // keep retrying (handled by GatewayClient)
-      writeStderrLine(`node host gateway connect failed: ${err.message}`);
-    },
-    onReconnectPaused: (info) => {
-      handleNodeHostReconnectPaused(info, {
-        exit: (code) => {
-          client.stop();
-          // Terminal auth/version pauses restart under a supervisor; close MCP
-          // subprocesses first so restart loops cannot orphan server processes.
-          void activeRuntime.close().finally(() => process.exit(code));
-        },
-      });
-    },
-    onClose: (code, reason) => {
-      gatewayHelloReceived = false;
-      activeRuntime.cancelAll();
-      writeStderrLine(`node host gateway closed (${code}): ${reason}`);
-    },
-  });
-  const activeRuntime = preparedRuntime.start({
-    client,
     onInventoryChanged: (nextInventory) => {
       inventory = nextInventory;
       publishInventory();
@@ -323,7 +395,6 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
     },
   });
 
-  let stopping = false;
   let resolveStopped: (() => void) | undefined;
   const stopped = new Promise<void>((resolve) => {
     resolveStopped = resolve;
