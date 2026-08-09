@@ -12,6 +12,7 @@ export { resolveQueueSettings } from "./queue/settings-runtime.js";
 export { clearFollowupQueue, refreshQueuedFollowupSession } from "./queue/state.js";
 export type {
   FollowupRun,
+  EnqueueFollowupRunOutcome,
   QueueDedupeMode,
   QueueDropPolicy,
   QueueMode,

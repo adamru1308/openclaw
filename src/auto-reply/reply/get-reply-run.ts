@@ -1404,6 +1404,16 @@ export async function runPreparedReply(
       extraSystemPromptStatic: extraSystemPromptStaticParts.join("\n\n"),
       skipProviderRuntimeHints: useFastReplyRuntime,
       allowEmptyAssistantReplyAsSilent,
+      ...(opts?.requiredVisibleReply
+        ? {
+            requiredVisibleReply: {
+              policy: opts.requiredVisibleReply,
+              retriesAttempted: 0,
+              silenceObserved: false,
+              unsafeObserved: false,
+            },
+          }
+        : {}),
       suppressNextUserMessagePersistence: isRoomEvent,
       suppressTranscriptOnlyAssistantPersistence: isRoomEvent,
       ...(!useFastReplyRuntime &&

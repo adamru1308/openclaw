@@ -8,6 +8,7 @@ import {
 import { makeAttemptResult } from "./run.overflow-compaction.fixture.js";
 import {
   loadRunOverflowCompactionHarness,
+  mockedBuildEmbeddedRunPayloads,
   mockedClassifyFailoverReason,
   mockedGlobalHookRunner,
   mockedIsFailoverAssistantError,
@@ -72,14 +73,22 @@ describe("runEmbeddedAgent incomplete-turn safety", () => {
     expect(warnMessages().join("\n")).not.toContain(text);
   }
 
-  function runAttemptCall(index: number): { prompt?: string } {
+  function runAttemptCall(index: number): {
+    prompt?: string;
+    requiredVisibleReply?: unknown;
+    suppressNextUserMessagePersistence?: boolean;
+  } {
     // Continuation prompt assertions read the exact prompt passed to the runner
     // attempt rather than derived result metadata.
     const call = mockedRunEmbeddedAttempt.mock.calls[index];
     if (!call) {
       throw new Error(`Expected run embedded attempt call ${index}`);
     }
-    return call[0] as { prompt?: string };
+    return call[0] as {
+      prompt?: string;
+      requiredVisibleReply?: unknown;
+      suppressNextUserMessagePersistence?: boolean;
+    };
   }
 
   it("emits the before_agent_run hook block message as the agent payload", async () => {
@@ -3173,6 +3182,386 @@ describe("runEmbeddedAgent incomplete-turn safety", () => {
     expect(result.payloads).toEqual([{ text: "NO_REPLY" }]);
     expect(result.meta.terminalReplyKind).toBe("silent-empty");
     expect(result.meta.livenessState).toBe("working");
+  });
+
+  it("retries a required visible reply once after a clean empty assistant turn", async () => {
+    const retryInstruction =
+      "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.";
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction,
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockReturnValue(null);
+    mockedBuildEmbeddedRunPayloads
+      .mockReturnValueOnce([])
+      .mockReturnValueOnce([{ text: "What do you need help with?" }]);
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          beforeAgentFinalizeRevisionReason: "required-visible-reply",
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: ["What do you need help with?"],
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "What do you need help with?" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      );
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      runId: "run-required-visible-empty-retry",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(runAttemptCall(0).requiredVisibleReply).toBe(requiredVisibleReply);
+    expect(runAttemptCall(1)).toMatchObject({
+      prompt: retryInstruction,
+      requiredVisibleReply,
+      suppressNextUserMessagePersistence: true,
+    });
+    expect(requiredVisibleReply).toMatchObject({
+      retriesAttempted: 1,
+      silenceObserved: true,
+    });
+    expect(result.payloads).toEqual([{ text: "What do you need help with?" }]);
+  });
+
+  it("never retries a required visible reply more than once", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockReturnValue(null);
+    mockedBuildEmbeddedRunPayloads.mockReturnValue([{ text: "NO_REPLY" }]);
+    const silentAttempt = makeAttemptResult({
+      assistantTexts: ["NO_REPLY"],
+      lastAssistant: {
+        role: "assistant",
+        stopReason: "stop",
+        provider: "openai",
+        model: "gpt-5.5",
+        content: [{ type: "text", text: "NO_REPLY" }],
+      } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+    });
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce({
+        ...silentAttempt,
+        beforeAgentFinalizeRevisionReason: "required-visible-reply",
+      })
+      .mockResolvedValueOnce(silentAttempt);
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      runId: "run-required-visible-exact-silent-retry-limit",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(requiredVisibleReply).toMatchObject({
+      retriesAttempted: 1,
+      silenceObserved: true,
+    });
+    expect(result.payloads).toEqual([{ text: "NO_REPLY" }]);
+  });
+
+  it("marks a partial length-limited required retry as safe for static fallback", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockReturnValue(null);
+    mockedBuildEmbeddedRunPayloads.mockImplementation(({ assistantTexts }) =>
+      assistantTexts.map((text) => ({ text })),
+    );
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          beforeAgentFinalizeRevisionReason: "required-visible-reply",
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: ["Partial answer"],
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "length",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "Partial answer" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+          currentAttemptAssistant: {
+            role: "assistant",
+            stopReason: "length",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "Partial answer" }],
+          } as unknown as EmbeddedRunAttemptResult["currentAttemptAssistant"],
+        }),
+      );
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      runId: "run-required-visible-retry-partial-length",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(result.payloads).toEqual([
+      expect.objectContaining({
+        text: expect.stringContaining("couldn't generate a response"),
+        isError: true,
+      }),
+    ]);
+    expect(result.meta.replayInvalid).toBe(true);
+    expect(result.meta.error?.fallbackSafe).toBe(true);
+  });
+
+  it("does not spend a third model call when the required-visible-reply retry fails silently", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockReturnValue(null);
+    mockedBuildEmbeddedRunPayloads.mockImplementation(({ assistantTexts }) =>
+      assistantTexts.map((text) => ({ text })),
+    );
+    const silentErrorAssistant = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: "An unknown error occurred",
+      provider: "openai",
+      model: "gpt-5.5",
+      content: [],
+    } as unknown as EmbeddedRunAttemptResult["lastAssistant"];
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          beforeAgentFinalizeRevisionReason: "required-visible-reply",
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          lastAssistant: silentErrorAssistant,
+          currentAttemptAssistant: silentErrorAssistant,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: ["This third generation must not happen."],
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "This third generation must not happen." }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      );
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      runId: "run-required-visible-retry-silent-error-budget",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(result.payloads).toEqual([{ text: "NO_REPLY" }]);
+    expect(result.meta.requiredVisibleReplyFallbackSafe).toBe(true);
+  });
+
+  it("does not escape a failed required-visible-reply retry into model fallback", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockImplementation((raw) =>
+      raw.includes("rate limit") ? "rate_limit" : null,
+    );
+    mockedIsFailoverAssistantError.mockImplementation(
+      (assistant) => assistant?.errorMessage === "rate limit exceeded",
+    );
+    mockedIsRateLimitAssistantError.mockImplementation(
+      (assistant) => assistant?.errorMessage === "rate limit exceeded",
+    );
+    mockedBuildEmbeddedRunPayloads.mockImplementation(({ assistantTexts }) =>
+      assistantTexts.map((text) => ({ text })),
+    );
+    const rateLimitAssistant = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: "rate limit exceeded",
+      provider: "openai",
+      model: "gpt-5.5",
+      content: [],
+    } as unknown as EmbeddedRunAttemptResult["lastAssistant"];
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          beforeAgentFinalizeRevisionReason: "required-visible-reply",
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          lastAssistant: rateLimitAssistant,
+          currentAttemptAssistant: rateLimitAssistant,
+        }),
+      );
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      modelFallbacksOverride: ["anthropic/fallback-model"],
+      runId: "run-required-visible-retry-model-fallback-budget",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(result.payloads).toEqual([{ text: "NO_REPLY" }]);
+    expect(result.meta.requiredVisibleReplyFallbackSafe).toBe(true);
+  });
+
+  it("marks an internal retry timeout safe for required-visible static fallback", async () => {
+    const requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1 as const,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    mockedClassifyFailoverReason.mockReturnValue(null);
+    mockedBuildEmbeddedRunPayloads.mockImplementation(({ assistantTexts }) =>
+      assistantTexts.map((text) => ({ text })),
+    );
+    mockedRunEmbeddedAttempt
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: [],
+          beforeAgentFinalizeRevisionReason: "required-visible-reply",
+          lastAssistant: {
+            role: "assistant",
+            stopReason: "stop",
+            provider: "openai",
+            model: "gpt-5.5",
+            content: [{ type: "text", text: "" }],
+          } as unknown as EmbeddedRunAttemptResult["lastAssistant"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          aborted: true,
+          externalAbort: false,
+          timedOut: true,
+          assistantTexts: [],
+          lastAssistant: undefined,
+          currentAttemptAssistant: undefined,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAttemptResult({
+          assistantTexts: ["This third generation must not happen."],
+        }),
+      );
+
+    const result = await runEmbeddedAgent({
+      ...overflowBaseRunParams,
+      allowEmptyAssistantReplyAsSilent: true,
+      requiredVisibleReply,
+      provider: "openai",
+      model: "gpt-5.5",
+      runId: "run-required-visible-retry-timeout-budget",
+    });
+
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(result.payloads).toEqual([{ text: "NO_REPLY" }]);
+    expect(result.meta.requiredVisibleReplyFallbackSafe).toBe(true);
   });
 
   it("retries post-tool openai-compatible empty stop turns even when empty silence is allowed", async () => {

@@ -207,6 +207,7 @@ type WebInboundCallbackMessageCommon = {
   quote?: WhatsAppInboundQuote;
   group?: WhatsAppInboundGroupContext;
   wasMentioned?: boolean;
+  explicitlyMentionedBot?: boolean;
 };
 
 type WebInboundCallbackAdmissionFields =

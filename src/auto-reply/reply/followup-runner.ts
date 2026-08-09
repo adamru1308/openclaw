@@ -11,6 +11,7 @@ import { resolveBootstrapWarningSignaturesSeen } from "../../agents/bootstrap-bu
 import { getCliSessionBinding } from "../../agents/cli-session.js";
 import { resolveContextTokensForModel } from "../../agents/context.js";
 import { DEFAULT_CONTEXT_TOKENS } from "../../agents/defaults.js";
+import { hasVisibleAgentPayload } from "../../agents/embedded-agent-runner/delivery-evidence.js";
 import { mergeEmbeddedAgentRunResultForModelFallbackExhaustion } from "../../agents/embedded-agent-runner/result-fallback-classifier.js";
 import { runEmbeddedAgent } from "../../agents/embedded-agent.js";
 import type { FastModeAutoProgressState } from "../../agents/fast-mode.js";
@@ -90,6 +91,11 @@ import {
 import type { ReplyDispatchKind } from "./reply-dispatcher.types.js";
 import type { ReplyOperation } from "./reply-run-registry.js";
 import { admitReplyTurn } from "./reply-turn-admission.js";
+import {
+  hasRequiredVisibleReplySideEffectEvidence,
+  resolveRequiredVisibleReplyPayloads,
+  shouldDeferRequiredVisibleReplyTerminalToResolver,
+} from "./required-visible-reply.js";
 import { isRoutableChannel, routeReply } from "./route-reply.js";
 import { incrementRunCompactionCount, persistRunSessionUsage } from "./session-run-accounting.js";
 import { createTypingSignaler } from "./typing-mode.js";
@@ -352,8 +358,17 @@ export function createFollowupRunner(params: {
     payloads: ReplyPayload[],
     queued: FollowupRun,
     resolvedRun: { provider: string; modelId: string },
-    options: { kind?: ReplyDispatchKind; mirror?: boolean; runId?: string } = {},
+    options: {
+      kind?: ReplyDispatchKind;
+      mirror?: boolean;
+      runId?: string;
+      abortSignal?: AbortSignal;
+    } = {},
   ) => {
+    const deliveryAborted = () => options.abortSignal?.aborted === true;
+    if (deliveryAborted()) {
+      return;
+    }
     // Check if we should route to originating channel.
     const { originatingChannel, originatingTo } = queued;
     const runtimeConfig = resolveQueuedReplyRuntimeConfig(queued.run.config);
@@ -386,6 +401,9 @@ export function createFollowupRunner(params: {
     let routedAnyCrossChannelPayloadToOrigin = false;
     const replyKind = options.kind ?? "final";
     const sendDispatcherPayload = async (payload: ReplyPayload) => {
+      if (deliveryAborted()) {
+        return;
+      }
       if (!opts?.onBlockReply) {
         return;
       }
@@ -395,6 +413,9 @@ export function createFollowupRunner(params: {
       await opts.onBlockReply(payload);
     };
     for (const payload of sendablePayloads) {
+      if (deliveryAborted()) {
+        return;
+      }
       const providerRoute = deliveryPlan.resolveFollowupRoute({
         payload,
         originatingChannel,
@@ -419,6 +440,9 @@ export function createFollowupRunner(params: {
                 ? "dispatcher"
                 : undefined;
       await typingSignals.signalTextDelta(payload.text);
+      if (deliveryAborted()) {
+        return;
+      }
 
       // Route to originating channel if set, otherwise fall back to dispatcher.
       if (deliveryRoute === "origin" && isRoutableChannel(originatingChannel) && originatingTo) {
@@ -438,6 +462,7 @@ export function createFollowupRunner(params: {
           requesterSenderE164: queued.run.senderE164,
           threadId: queued.originatingThreadId,
           cfg: runtimeConfig,
+          abortSignal: options.abortSignal,
           mirror: hasTranscriptOwner ? false : options.mirror,
           replyKind,
           runId: options.runId,
@@ -445,6 +470,12 @@ export function createFollowupRunner(params: {
         if (!result.ok) {
           const errorMsg = result.error ?? "unknown error";
           logVerbose(`followup queue: route-reply failed: ${errorMsg}`);
+          if (result.sentBeforeError) {
+            logVerbose(
+              "followup queue: suppressing fallback delivery after a partial provider send",
+            );
+            continue;
+          }
           const provider = resolveOriginMessageProvider({
             provider: queued.run.messageProvider,
           });
@@ -474,6 +505,9 @@ export function createFollowupRunner(params: {
       } else if (deliveryRoute === "dispatcher") {
         await sendDispatcherPayload(payload);
       }
+    }
+    if (deliveryAborted()) {
+      return;
     }
     if (
       crossChannelRouteFailureNeedsNotice &&
@@ -606,6 +640,7 @@ export function createFollowupRunner(params: {
         return;
       }
       replyOperation = admission.operation;
+      const runAbortSignal = replyOperation.abortSignal;
       if (replyOperation.sessionId !== run.sessionId) {
         run = { ...run, sessionId: replyOperation.sessionId };
         effectiveQueued = { ...effectiveQueued, run };
@@ -668,6 +703,7 @@ export function createFollowupRunner(params: {
           kind: "block",
           mirror: false,
           runId,
+          abortSignal: runAbortSignal,
         });
       };
       const notifyPreflightCompaction = shouldNotifyUserAboutCompaction(runtimeConfig)
@@ -725,6 +761,7 @@ export function createFollowupRunner(params: {
             ],
             effectiveQueued,
             { provider: fallbackProvider, modelId: fallbackModel },
+            { abortSignal: runAbortSignal },
           );
           return;
         }
@@ -836,7 +873,6 @@ export function createFollowupRunner(params: {
       fallbackProvider = run.provider;
       fallbackModel = run.model;
       replyOperation.setPhase("running");
-      const runAbortSignal = replyOperation.abortSignal;
       let pendingLifecycleTerminal:
         | {
             provider: string;
@@ -850,6 +886,22 @@ export function createFollowupRunner(params: {
       const fastModeAutoProgressState: FastModeAutoProgressState = {
         offAnnounced: false,
         resetAnnounced: false,
+      };
+      const cliFallbackCandidateKeys = new Set<string>();
+      const fallbackCandidateKey = (provider: string, model: string) =>
+        JSON.stringify([provider, model]);
+      const shouldStopFallbackAfterRequiredVisibleReplyRetry = (): boolean => {
+        const runtime = run.requiredVisibleReply;
+        if (
+          runtime?.silenceObserved !== true ||
+          runtime.retriesAttempted < runtime.policy.maxRetries
+        ) {
+          return false;
+        }
+        // The embedded runner already spent the only hidden retry. A new
+        // fallback candidate would be an unbounded third model generation.
+        runtime.unsafeObserved = true;
+        return true;
       };
       try {
         const outcomePlan = buildAgentRuntimeOutcomePlan();
@@ -876,8 +928,29 @@ export function createFollowupRunner(params: {
               workspaceDir: run.workspaceDir,
             });
           },
-          classifyResult: ({ result, provider, model }) =>
-            outcomePlan.classifyRunResult({ result, provider, model }),
+          shouldStopFallbackOnError: shouldStopFallbackAfterRequiredVisibleReplyRetry,
+          classifyResult: ({ result, provider, model }) => {
+            if (
+              shouldDeferRequiredVisibleReplyTerminalToResolver({
+                runtime: run.requiredVisibleReply,
+                result,
+              })
+            ) {
+              return null;
+            }
+            const classification = outcomePlan.classifyRunResult({ result, provider, model });
+            const isCleanRequiredVisibleReplyCliSilence =
+              run.requiredVisibleReply !== undefined &&
+              cliFallbackCandidateKeys.has(fallbackCandidateKey(provider, model)) &&
+              classification !== null &&
+              classification !== undefined &&
+              "code" in classification &&
+              classification.code === "empty_result" &&
+              (result.payloads?.length ?? 0) === 0 &&
+              result.meta?.error === undefined &&
+              !hasRequiredVisibleReplySideEffectEvidence(result);
+            return isCleanRequiredVisibleReplyCliSilence ? null : classification;
+          },
           mergeExhaustedResult: mergeEmbeddedAgentRunResultForModelFallbackExhaustion,
           run: async (provider, model, runOptions) => {
             const suppressQueuedUserPersistenceForCandidate =
@@ -943,7 +1016,7 @@ export function createFollowupRunner(params: {
                     provider,
                     modelId: model,
                   },
-                  { kind: "tool", mirror: false, runId },
+                  { kind: "tool", mirror: false, runId, abortSignal: runAbortSignal },
                 );
                 if (payload.isError === true) {
                   markVisibleToolErrorProgress();
@@ -951,6 +1024,7 @@ export function createFollowupRunner(params: {
               });
             try {
               if (isCliProvider(cliExecutionProvider, runtimeConfig)) {
+                cliFallbackCandidateKeys.add(fallbackCandidateKey(provider, model));
                 const cliSessionBinding = getCliSessionBinding(
                   activeSessionEntry,
                   cliExecutionProvider,
@@ -1018,7 +1092,7 @@ export function createFollowupRunner(params: {
                           provider,
                           modelId: model,
                         },
-                        { kind: "tool", mirror: false, runId },
+                        { kind: "tool", mirror: false, runId, abortSignal: runAbortSignal },
                       );
                     });
                   },
@@ -1185,6 +1259,7 @@ export function createFollowupRunner(params: {
                 ownerNumbers: run.ownerNumbers,
                 enforceFinalTag: run.enforceFinalTag,
                 allowEmptyAssistantReplyAsSilent: run.allowEmptyAssistantReplyAsSilent,
+                requiredVisibleReply: run.requiredVisibleReply,
                 provider,
                 model,
                 ...selectedAuthProfile,
@@ -1380,7 +1455,29 @@ export function createFollowupRunner(params: {
         });
       }
 
-      const payloadArray = runResult.payloads ?? [];
+      const committedMessagingToolSourceReplyDelivery =
+        runResult.didDeliverSourceReplyViaMessageTool === true ||
+        hasVisibleAgentPayload({ payloads: runResult.messagingToolSourceReplyPayloads });
+      const requiredVisibleReplyResolution = resolveRequiredVisibleReplyPayloads({
+        runtime: run.requiredVisibleReply,
+        payloads: runResult.payloads ?? [],
+        sourceReplyDeliveryMode: run.sourceReplyDeliveryMode,
+        sourceReplyAlreadyDelivered: committedMessagingToolSourceReplyDelivery,
+        operationAborted: replyOperation.result?.kind === "aborted",
+        sideEffectEvidence:
+          observedVisibleToolErrorProgress || hasRequiredVisibleReplySideEffectEvidence(runResult),
+        allowStaticSilenceInference: usedCliProvider,
+      });
+      const payloadArray = requiredVisibleReplyResolution.payloads;
+      if (
+        usedCliProvider &&
+        requiredVisibleReplyResolution.fallbackApplied &&
+        run.requiredVisibleReply?.silenceObserved !== true
+      ) {
+        logVerbose(
+          "followup queue: required visible CLI silence uses static fallback because native CLI replay safety is unavailable",
+        );
+      }
       if (payloadArray.length === 0) {
         return;
       }
@@ -1444,10 +1541,21 @@ export function createFollowupRunner(params: {
       }
 
       if (run.sourceReplyDeliveryMode === "message_tool_only") {
-        logVerbose(
-          "followup queue: automatic source delivery suppressed by sourceReplyDeliveryMode: message_tool_only",
+        const sourceDeliverablePayloads = deliveryPayloads.filter(
+          (payload) =>
+            getReplyPayloadMetadata(payload)?.deliverDespiteSourceReplySuppression === true,
         );
-        return;
+        if (sourceDeliverablePayloads.length > 0) {
+          deliveryPayloads = sourceDeliverablePayloads;
+        } else {
+          logVerbose(
+            "followup queue: automatic source delivery suppressed by sourceReplyDeliveryMode: message_tool_only",
+          );
+          return;
+        }
+        logVerbose(
+          "followup queue: delivering required source-visible payload despite sourceReplyDeliveryMode: message_tool_only",
+        );
       }
 
       await sendFollowupPayloads(
@@ -1457,7 +1565,7 @@ export function createFollowupRunner(params: {
           provider: providerUsed,
           modelId: modelUsed,
         },
-        { runId },
+        { runId, abortSignal: runAbortSignal },
       );
     } finally {
       for (const end of endDeliveryCorrelations.toReversed()) {

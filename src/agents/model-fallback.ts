@@ -266,6 +266,14 @@ type ModelFallbackErrorHandler = (attempt: {
   total: number;
 }) => void | Promise<void>;
 
+type ModelFallbackStopPredicate = (attempt: {
+  provider: string;
+  model: string;
+  error: unknown;
+  attempt: number;
+  total: number;
+}) => boolean | Promise<boolean>;
+
 type ModelFallbackStepHandler = (step: ModelFallbackStepFields) => void | Promise<void>;
 
 export type ModelFallbackResultClassification =
@@ -1297,6 +1305,8 @@ type RunWithModelFallbackParams<T> = {
   fallbacksOverride?: string[];
   run: ModelFallbackRunFn<T>;
   onError?: ModelFallbackErrorHandler;
+  /** Stops the chain after a failed candidate when the caller owns a stricter shared retry budget. */
+  shouldStopFallbackOnError?: ModelFallbackStopPredicate;
   onFallbackStep?: ModelFallbackStepHandler;
   classifyResult?: ModelFallbackResultClassifier<T>;
   mergeExhaustedResult?: (params: { latestResult: T; preferredResult: T }) => T;
@@ -1711,6 +1721,17 @@ async function runWithModelFallbackInternal<T>(
       (!exhaustionResult || attemptRun.exhaustionResult.priority >= exhaustionResult.priority)
     ) {
       exhaustionResult = attemptRun.exhaustionResult;
+    }
+    if (
+      await params.shouldStopFallbackOnError?.({
+        provider: candidate.provider,
+        model: candidate.model,
+        error: err,
+        attempt: i + 1,
+        total: candidates.length,
+      })
+    ) {
+      throw err;
     }
     {
       // Local runtime coordination errors (session write-lock timeout, embedded

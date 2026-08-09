@@ -152,6 +152,8 @@ export type EmbeddedAgentRunMeta = {
   providerStarted?: boolean;
   agentHarnessResultClassification?: "empty" | "reasoning-only" | "planning-only";
   terminalReplyKind?: "silent-empty";
+  /** A consumed strict-visible retry ended internally without side effects; static fallback is safe. */
+  requiredVisibleReplyFallbackSafe?: boolean;
   yielded?: boolean;
   error?: {
     kind:

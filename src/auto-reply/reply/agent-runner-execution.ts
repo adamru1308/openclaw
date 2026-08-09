@@ -146,6 +146,10 @@ import type { ReplyMediaContext } from "./reply-media-paths.js";
 import { createReplyMediaContext } from "./reply-media-paths.runtime.js";
 import type { ReplyOperation } from "./reply-run-registry.js";
 import { isReplyProfilerEnabled } from "./reply-timing-tracker.js";
+import {
+  hasRequiredVisibleReplySideEffectEvidence,
+  shouldDeferRequiredVisibleReplyTerminalToResolver,
+} from "./required-visible-reply.js";
 import type { TypingSignaler } from "./typing-mode.js";
 
 // Maximum number of LiveSessionModelSwitchError retries before surfacing a
@@ -1995,6 +1999,16 @@ export async function runAgentTurnWithFallback(params: {
       },
     );
   };
+  let requiredVisibleReplyFallbackStopped = false;
+  const shouldStopFallbackAfterRequiredVisibleReplyRetry = (): boolean => {
+    const runtime = params.followupRun.run.requiredVisibleReply;
+    if (runtime?.silenceObserved !== true || runtime.retriesAttempted < runtime.policy.maxRetries) {
+      return false;
+    }
+    runtime.unsafeObserved = true;
+    requiredVisibleReplyFallbackStopped = true;
+    return true;
+  };
 
   while (true) {
     try {
@@ -2085,6 +2099,9 @@ export async function runAgentTurnWithFallback(params: {
         params.opts?.allowProgressCallbacksWhenSourceDeliverySuppressed !== true;
       const onToolResult = params.opts?.onToolResult;
       const outcomePlan = buildAgentRuntimeOutcomePlan();
+      const cliFallbackCandidateKeys = new Set<string>();
+      const fallbackCandidateKey = (provider: string, model: string) =>
+        JSON.stringify([provider, model]);
       const runLane = CommandLane.Main;
       const runAbortSignal = params.replyOperation?.abortSignal ?? params.opts?.abortSignal;
       let queuedUserMessagePersistedAcrossFallback = false;
@@ -2140,7 +2157,16 @@ export async function runAgentTurnWithFallback(params: {
               step,
             });
           },
+          shouldStopFallbackOnError: shouldStopFallbackAfterRequiredVisibleReplyRetry,
           classifyResult: async ({ result, provider, model }) => {
+            if (
+              shouldDeferRequiredVisibleReplyTerminalToResolver({
+                runtime: params.followupRun.run.requiredVisibleReply,
+                result,
+              })
+            ) {
+              return null;
+            }
             const classification = outcomePlan.classifyRunResult({
               result,
               provider,
@@ -2150,6 +2176,19 @@ export async function runAgentTurnWithFallback(params: {
                 blockReplyPipeline?.hasBuffered() || blockReplyPipeline?.didStream(),
               ),
             });
+            const isCleanRequiredVisibleReplyCliSilence =
+              params.followupRun.run.requiredVisibleReply !== undefined &&
+              cliFallbackCandidateKeys.has(fallbackCandidateKey(provider, model)) &&
+              classification !== null &&
+              classification !== undefined &&
+              "code" in classification &&
+              classification.code === "empty_result" &&
+              (result.payloads?.length ?? 0) === 0 &&
+              result.meta?.error === undefined &&
+              !hasRequiredVisibleReplySideEffectEvidence(result);
+            if (isCleanRequiredVisibleReplyCliSilence) {
+              return null;
+            }
             if (classification) {
               await rollbackClassifiedFallbackCandidateSelection(provider, model);
             }
@@ -2237,6 +2276,7 @@ export async function runAgentTurnWithFallback(params: {
             );
 
             if (isCliProvider(cliExecutionProvider, runtimeConfig)) {
+              cliFallbackCandidateKeys.add(fallbackCandidateKey(provider, model));
               const cliSessionBinding = getCliSessionBinding(
                 params.getActiveSessionEntry(),
                 cliExecutionProvider,
@@ -2532,6 +2572,7 @@ export async function runAgentTurnWithFallback(params: {
                     forceMessageTool:
                       params.followupRun.run.sourceReplyDeliveryMode === "message_tool_only",
                     silentReplyPromptMode: params.followupRun.run.silentReplyPromptMode,
+                    requiredVisibleReply: params.followupRun.run.requiredVisibleReply,
                     suppressNextUserMessagePersistence: suppressQueuedUserPersistenceForCandidate,
                     onUserMessagePersisted: notifyUserMessagePersisted,
                     suppressTranscriptOnlyAssistantPersistence:
@@ -3138,6 +3179,17 @@ export async function runAgentTurnWithFallback(params: {
 
       if (isReplyOperationUserAbort(params.replyOperation)) {
         takePendingLifecycleTerminal()?.emit("error", err);
+        return {
+          kind: "final",
+          payload: {
+            text: SILENT_REPLY_TOKEN,
+          },
+        };
+      }
+
+      if (requiredVisibleReplyFallbackStopped) {
+        takePendingLifecycleTerminal()?.emit("error", err);
+        params.replyOperation?.fail("run_failed", err);
         return {
           kind: "final",
           payload: {

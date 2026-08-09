@@ -340,6 +340,29 @@ describe("runPreparedReply media-only handling", () => {
     expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(true);
   });
 
+  it("creates fresh request-scoped required-visible reply state", async () => {
+    const policy = {
+      retryInstruction:
+        "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+      fallbackText: "You mentioned me — what do you need?",
+      maxRetries: 1 as const,
+    };
+
+    await runPreparedReply(
+      baseParams({
+        opts: { requiredVisibleReply: policy },
+      }),
+    );
+
+    const call = requireLastRunReplyAgentCall();
+    expect(call.followupRun.run.requiredVisibleReply).toEqual({
+      policy,
+      retriesAttempted: 0,
+      silenceObserved: false,
+      unsafeObserved: false,
+    });
+  });
+
   it("hydrates runtime thinking metadata before trusting static provider support", async () => {
     const resolveThinkingCatalog = vi.fn(async () => [
       {

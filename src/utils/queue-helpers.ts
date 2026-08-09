@@ -102,6 +102,7 @@ export function applyQueueDropPolicy<T>(params: {
   summarize: (item: T) => string;
   summaryLimit?: number;
   onDrop?: (items: T[]) => void;
+  canDrop?: (item: T) => boolean;
 }): boolean {
   const cap = params.queue.cap;
   if (cap <= 0 || params.queue.items.length < cap) {
@@ -111,7 +112,22 @@ export function applyQueueDropPolicy<T>(params: {
     return false;
   }
   const dropCount = params.queue.items.length - cap + 1;
-  const dropped = params.queue.items.splice(0, dropCount);
+  const dropIndexes: number[] = [];
+  for (const [index, item] of params.queue.items.entries()) {
+    if (!params.canDrop || params.canDrop(item)) {
+      dropIndexes.push(index);
+      if (dropIndexes.length === dropCount) {
+        break;
+      }
+    }
+  }
+  if (dropIndexes.length < dropCount) {
+    return false;
+  }
+  const dropped = dropIndexes.map((index) => params.queue.items[index]);
+  for (const index of dropIndexes.toReversed()) {
+    params.queue.items.splice(index, 1);
+  }
   params.onDrop?.(dropped);
   if (params.queue.dropPolicy === "summarize") {
     for (const item of dropped) {

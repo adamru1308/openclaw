@@ -315,6 +315,13 @@ type FallbackRunnerParams = {
   sessionId?: string;
   abortSignal?: AbortSignal;
   run: (provider: string, model: string) => Promise<unknown>;
+  shouldStopFallbackOnError?: (params: {
+    provider: string;
+    model: string;
+    error: unknown;
+    attempt: number;
+    total: number;
+  }) => boolean | Promise<boolean>;
   classifyResult?: (params: {
     result: { payloads?: Array<{ text?: string; isError?: boolean; isReasoning?: boolean }> };
     provider: string;
@@ -1295,6 +1302,65 @@ describe("runAgentTurnWithFallback", () => {
     expect(fallbackCall.abortSignal).toBe(replyOperation.abortSignal);
     expect(fallbackCall.sessionId).toBe("session");
     expect(embeddedCall.abortSignal).toBe(replyOperation.abortSignal);
+  });
+
+  it("does not launch a fallback candidate after a required-visible retry throws", async () => {
+    const followupRun = createFollowupRun();
+    const requiredVisibleReply: NonNullable<FollowupRun["run"]["requiredVisibleReply"]> = {
+      policy: {
+        retryInstruction: "Answer the direct mention or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    followupRun.run.requiredVisibleReply = requiredVisibleReply;
+    const retryFailure = new Error("required-visible retry failed before normalization");
+    state.runEmbeddedAgentMock
+      .mockImplementationOnce(async () => {
+        requiredVisibleReply.silenceObserved = true;
+        requiredVisibleReply.retriesAttempted = 1;
+        throw retryFailure;
+      })
+      .mockResolvedValueOnce({
+        payloads: [{ text: "third generation must not run" }],
+        meta: {},
+      });
+    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => {
+      try {
+        await params.run("anthropic", "claude");
+      } catch (error) {
+        const shouldStop = await params.shouldStopFallbackOnError?.({
+          provider: "anthropic",
+          model: "claude",
+          error,
+          attempt: 1,
+          total: 2,
+        });
+        if (shouldStop) {
+          throw error;
+        }
+        return {
+          outcome: "completed" as const,
+          result: await params.run("openai", "gpt-5.4"),
+          provider: "openai",
+          model: "gpt-5.4",
+          attempts: [],
+        };
+      }
+      throw new Error("expected first candidate to fail");
+    });
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams({ followupRun }));
+
+    expect(state.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    expect(requiredVisibleReply.unsafeObserved).toBe(true);
+    expect(result).toEqual({
+      kind: "final",
+      payload: { text: SILENT_REPLY_TOKEN },
+    });
   });
 
   it("passes the hydrated run account to embedded execution", async () => {
@@ -3709,6 +3775,133 @@ describe("runAgentTurnWithFallback", () => {
     const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("success");
+  });
+
+  it("defers clean required-visible CLI silence to terminal static resolution", async () => {
+    state.isCliProviderMock.mockReturnValue(true);
+    const followupRun = createFollowupRun();
+    followupRun.run.provider = "codex-cli";
+    followupRun.run.model = "gpt-5.4";
+    followupRun.run.requiredVisibleReply = {
+      policy: {
+        retryInstruction: "Answer the direct mention or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+    state.runCliAgentMock.mockResolvedValueOnce({
+      payloads: [],
+      meta: {
+        agentMeta: {
+          provider: "codex-cli",
+          model: "gpt-5.4",
+        },
+      },
+    });
+    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => {
+      const result = (await params.run("codex-cli", "gpt-5.4")) as {
+        payloads?: Array<{ text?: string; isError?: boolean; isReasoning?: boolean }>;
+      };
+      expect(
+        await params.classifyResult?.({
+          result,
+          provider: "codex-cli",
+          model: "gpt-5.4",
+          attempt: 1,
+          total: 2,
+        }),
+      ).toBeNull();
+      return {
+        outcome: "completed" as const,
+        result,
+        provider: "codex-cli",
+        model: "gpt-5.4",
+        attempts: [],
+      };
+    });
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams({ followupRun }));
+
+    expect(result.kind).toBe("success");
+    expect(state.runCliAgentMock).toHaveBeenCalledTimes(1);
+    expect(state.runEmbeddedAgentMock).not.toHaveBeenCalled();
+  });
+
+  it("defers a fallback-safe required-visible retry terminal without another model", async () => {
+    const followupRun = createFollowupRun();
+    followupRun.run.provider = "openai";
+    followupRun.run.model = "gpt-5.4";
+    followupRun.run.requiredVisibleReply = {
+      policy: {
+        retryInstruction: "Answer the direct mention or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1,
+      },
+      retriesAttempted: 1,
+      silenceObserved: true,
+    };
+    const incompleteResult = {
+      payloads: [{ text: "Agent couldn't generate a response.", isError: true }],
+      meta: {
+        replayInvalid: true,
+        error: {
+          kind: "incomplete_turn",
+          message: "Agent couldn't generate a response.",
+          fallbackSafe: true,
+        },
+      },
+    };
+    state.runEmbeddedAgentMock
+      .mockResolvedValueOnce(incompleteResult)
+      .mockResolvedValueOnce({ payloads: [{ text: "A third model must not run." }], meta: {} });
+    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => {
+      const result = (await params.run("openai", "gpt-5.4")) as typeof incompleteResult;
+      const classification = await params.classifyResult?.({
+        result,
+        provider: "openai",
+        model: "gpt-5.4",
+        attempt: 1,
+        total: 2,
+      });
+      if (classification) {
+        const classifiedError = new Error("fallback-safe incomplete retry terminal");
+        const shouldStop = await params.shouldStopFallbackOnError?.({
+          provider: "openai",
+          model: "gpt-5.4",
+          error: classifiedError,
+          attempt: 1,
+          total: 2,
+        });
+        if (shouldStop) {
+          throw classifiedError;
+        }
+        return {
+          result: await params.run("anthropic", "claude-opus-4-7"),
+          provider: "anthropic",
+          model: "claude-opus-4-7",
+          attempts: [],
+        };
+      }
+      return {
+        outcome: "completed" as const,
+        result,
+        provider: "openai",
+        model: "gpt-5.4",
+        attempts: [],
+      };
+    });
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams({ followupRun }));
+
+    expect(result.kind).toBe("success");
+    expect(state.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    if (result.kind === "success") {
+      expect(result.runResult).toBe(incompleteResult);
+    }
   });
 
   it("does not classify empty final payloads after block replies were sent", async () => {

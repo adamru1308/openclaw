@@ -21,6 +21,7 @@ import {
 import {
   debugMention,
   isBotMentionedFromTargets,
+  isNativeBotMentionFromTargets,
   resolveMentionTargets,
   resolveOwnerList,
 } from "./mentions.js";
@@ -243,6 +244,42 @@ describe("isBotMentionedFromTargets", () => {
       selfJid: "15551234567@s.whatsapp.net",
     });
     expectMentioned(msg, { mentionRegexes: [] }, true);
+  });
+});
+
+describe("isNativeBotMentionFromTargets", () => {
+  it("matches only a native mention identity that overlaps the bot", () => {
+    const msg = makeMsg({
+      body: "hey",
+      mentionedJids: ["15551234567@s.whatsapp.net"],
+      selfE164: "+15551234567",
+      selfJid: "15551234567@s.whatsapp.net",
+    });
+
+    expect(isNativeBotMentionFromTargets(resolveMentionTargets(msg))).toBe(true);
+  });
+
+  it("does not treat regex or phone text matches as native mentions", () => {
+    for (const body of ["openclaw can you help?", "please check +1 555 123 4567"]) {
+      const msg = makeMsg({
+        body,
+        selfE164: "+15551234567",
+        selfJid: "15551234567@s.whatsapp.net",
+      });
+
+      expect(isNativeBotMentionFromTargets(resolveMentionTargets(msg))).toBe(false);
+    }
+  });
+
+  it("does not match a native mention of another participant", () => {
+    const msg = makeMsg({
+      body: "hey",
+      mentionedJids: ["19998887777@s.whatsapp.net"],
+      selfE164: "+15551234567",
+      selfJid: "15551234567@s.whatsapp.net",
+    });
+
+    expect(isNativeBotMentionFromTargets(resolveMentionTargets(msg))).toBe(false);
   });
 });
 

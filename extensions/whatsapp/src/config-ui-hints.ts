@@ -26,6 +26,10 @@ export const whatsAppChannelConfigUiHints = {
     label: "WhatsApp Mention Pattern Policy",
     help: "Scopes configured groupChat mentionPatterns to selected WhatsApp conversation IDs such as 123@g.us.",
   },
+  directMentionFallbackByGroup: {
+    label: "WhatsApp Direct-Mention Fallbacks",
+    help: 'Maps WhatsApp group JIDs to "off", "static", or "retry" for strict native bot mentions. Exact group entries override "*"; the default is off.',
+  },
   "mentionPatterns.mode": {
     label: "WhatsApp Mention Pattern Mode",
     help: '"allow" enables configured regex mention patterns unless denyIn matches; "deny" disables them unless allowIn matches.',

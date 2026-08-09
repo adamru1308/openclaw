@@ -6,6 +6,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { saveSessionStore, type SessionEntry } from "../../config/sessions.js";
 import { readSessionStoreForTest } from "../../config/sessions/test-helpers.js";
 import type { TypingMode } from "../../config/types.js";
+import { getReplyPayloadMetadata } from "../reply-payload.js";
 import type { TemplateContext } from "../templating.js";
 import type { GetReplyOptions } from "../types.js";
 import {
@@ -20,7 +21,11 @@ import {
   type ReplyOperationRunState,
   type ReplyOptionsWithOperationRunState,
 } from "./reply-operation-run-state.js";
-import { createReplyOperation, testing as replyRunTesting } from "./reply-run-registry.js";
+import {
+  createReplyOperation,
+  replyRunRegistry,
+  testing as replyRunTesting,
+} from "./reply-run-registry.js";
 import { consumeReplyUsageState } from "./reply-usage-state.js";
 import { createMockTypingController } from "./test-helpers.js";
 
@@ -157,6 +162,16 @@ beforeEach(() => {
   vi.mocked(scheduleFollowupDrain).mockReset();
   vi.stubEnv("OPENCLAW_TEST_FAST", "1");
 });
+
+function rejectNextFollowupAdmission(reason: "aborted" | "duplicate" | "overflow"): void {
+  vi.mocked(enqueueFollowupRun).mockImplementationOnce((...args) => {
+    const onOutcome = args[6] as
+      | ((outcome: { status: "rejected"; reason: typeof reason }) => void)
+      | undefined;
+    onOutcome?.({ status: "rejected", reason });
+    return false;
+  });
+}
 
 function createMinimalRun(params?: {
   opts?: GetReplyOptions & ReplyOptionsWithOperationRunState;
@@ -406,8 +421,8 @@ describe("runReplyAgent heartbeat followup guard", () => {
     expect(state.runEmbeddedAgentMock).not.toHaveBeenCalled();
   });
 
-  it("cleans up typing when followup admission is rejected", async () => {
-    vi.mocked(enqueueFollowupRun).mockReturnValueOnce(false);
+  it("does not emit a fallback when duplicate followup admission is rejected", async () => {
+    rejectNextFollowupAdmission("duplicate");
     const { run, typing } = createMinimalRun({
       opts: { isHeartbeat: false },
       isActive: true,
@@ -421,6 +436,39 @@ describe("runReplyAgent heartbeat followup guard", () => {
     expect(result).toBeUndefined();
     expect(vi.mocked(enqueueFollowupRun)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(scheduleFollowupDrain)).not.toHaveBeenCalled();
+    expect(state.runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(typing.cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns one marked static fallback when overflow rejects a required followup", async () => {
+    rejectNextFollowupAdmission("overflow");
+    const { run, typing } = createMinimalRun({
+      opts: { isHeartbeat: false },
+      isActive: true,
+      shouldFollowup: true,
+      resolvedQueueMode: "collect",
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me - what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 0,
+          silenceObserved: false,
+        },
+      },
+    });
+
+    const result = await run();
+
+    expect(result).not.toBeInstanceOf(Array);
+    expect(result).toMatchObject({ text: "You mentioned me - what do you need?" });
+    expect(getReplyPayloadMetadata(result as object)).toMatchObject({
+      deliverDespiteSourceReplySuppression: true,
+    });
     expect(state.runEmbeddedAgentMock).not.toHaveBeenCalled();
     expect(typing.cleanup).toHaveBeenCalledTimes(1);
   });
@@ -919,6 +967,329 @@ describe("runReplyAgent typing (heartbeat)", () => {
     expect(onPartialReply).not.toHaveBeenCalled();
     expect(onBlockReply).not.toHaveBeenCalled();
     expect(res).toBeUndefined();
+  });
+
+  it("replaces exhausted required silence with one source-deliverable clarification", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "NO_REPLY" }],
+      meta: {
+        replayInvalid: true,
+        requiredVisibleReplyFallbackSafe: true,
+      },
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    expect(payload).toMatchObject({ text: "You mentioned me — what do you need?" });
+    expect(getReplyPayloadMetadata(payload as object)).toMatchObject({
+      deliverDespiteSourceReplySuppression: true,
+    });
+  });
+
+  it("replaces a replay-safe incomplete required retry with one clarification", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "Agent couldn't generate a response.", isError: true }],
+      meta: {
+        replayInvalid: true,
+        error: {
+          kind: "incomplete_turn",
+          message: "Agent couldn't generate a response.",
+          fallbackSafe: true,
+        },
+      },
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    expect(payload).toMatchObject({ text: "You mentioned me — what do you need?" });
+    expect(getReplyPayloadMetadata(payload as object)).toMatchObject({
+      deliverDespiteSourceReplySuppression: true,
+    });
+  });
+
+  it.each([
+    ["user abort", "abortByUser"],
+    ["restart abort", "abortForRestart"],
+  ] as const)("keeps required silence private after a %s", async (_label, abortMethod) => {
+    state.runEmbeddedAgentMock.mockImplementationOnce(async () => {
+      const operation = replyRunRegistry.get("main");
+      if (!operation) {
+        throw new Error("expected active reply operation");
+      }
+      operation[abortMethod]();
+      return { payloads: [{ text: "NO_REPLY" }], meta: {} };
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    if (abortMethod === "abortByUser") {
+      expect(payload).toBeUndefined();
+    } else {
+      expect(payload?.text).toContain("Gateway is restarting");
+    }
+    expect(payload?.text).not.toBe("You mentioned me — what do you need?");
+  });
+
+  it("keeps required silence private when restart recovery is armed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openclaw-required-visible-restart-"));
+    const storePath = join(dir, "sessions.json");
+    const sessionEntry: SessionEntry = {
+      sessionId: "session",
+      updatedAt: Date.now(),
+    };
+    const sessionStore = { main: sessionEntry };
+    await saveSessionStore(storePath, sessionStore, { skipMaintenance: true });
+    state.runEmbeddedAgentMock.mockImplementationOnce(async () => {
+      const operation = replyRunRegistry.get("main");
+      if (!operation) {
+        throw new Error("expected active reply operation");
+      }
+      const storedDuringRun = requireStoredSessionEntry(storePath);
+      const armedEntry = { ...storedDuringRun, abortedLastRun: true };
+      sessionStore.main = armedEntry;
+      await saveSessionStore(storePath, { main: armedEntry }, { skipMaintenance: true });
+      operation.abortForRestart();
+      throw Object.assign(new Error("aborted for restart"), { name: "AbortError" });
+    });
+
+    try {
+      const { run } = createMinimalRun({
+        sessionCtx: {
+          Provider: "whatsapp",
+          OriginatingChannel: "whatsapp",
+          OriginatingTo: "123@g.us",
+          AccountId: "default",
+        },
+        sessionEntry,
+        sessionStore,
+        sessionKey: "main",
+        storePath,
+        runOverrides: {
+          sourceReplyDeliveryMode: "message_tool_only",
+          requiredVisibleReply: {
+            policy: {
+              retryInstruction:
+                "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+              fallbackText: "You mentioned me — what do you need?",
+              maxRetries: 1,
+            },
+            retriesAttempted: 1,
+            silenceObserved: true,
+          },
+        },
+      });
+
+      const result = await run();
+      const payload = Array.isArray(result) ? result[0] : result;
+
+      expect(payload).toMatchObject({ text: "NO_REPLY" });
+      expect(getReplyPayloadMetadata(payload as object)).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks a successful required-visible retry answer for source delivery", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "I can help with the pool pump estimate." }],
+      meta: { toolSummary: { calls: 1 } },
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    expect(payload).toMatchObject({ text: "I can help with the pool pump estimate." });
+    expect(getReplyPayloadMetadata(payload as object)).toMatchObject({
+      deliverDespiteSourceReplySuppression: true,
+    });
+  });
+
+  it("delivers a required-visible retry answer after a non-source side effect", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "The scheduled check is ready." }],
+      successfulCronAdds: 1,
+      meta: { replayInvalid: true },
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    expect(payload).toMatchObject({ text: "The scheduled check is ready." });
+    expect(getReplyPayloadMetadata(payload as object)).toMatchObject({
+      deliverDespiteSourceReplySuppression: true,
+    });
+  });
+
+  it("does not duplicate a required-visible answer already sent to the source", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "This private final must not be sent again." }],
+      didDeliverSourceReplyViaMessageTool: true,
+      messagingToolSourceReplyPayloads: [{ text: "Already delivered to the source." }],
+      meta: {},
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payload = Array.isArray(result) ? result[0] : result;
+
+    expect(payload).toMatchObject({ text: "This private final must not be sent again." });
+    expect(
+      getReplyPayloadMetadata(payload as object)?.deliverDespiteSourceReplySuppression,
+    ).not.toBe(true);
+  });
+
+  it("does not add a required-visible clarification after a committed side effect", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "NO_REPLY" }],
+      didSendViaMessagingTool: true,
+      meta: {},
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payloads = Array.isArray(result) ? result : result ? [result] : [];
+
+    expect(payloads).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      ]),
+    );
+  });
+
+  it("does not add a required-visible clarification after accepting a child session", async () => {
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "NO_REPLY" }],
+      acceptedSessionSpawns: [{ childSessionKey: "agent:child:one", runId: "child-run" }],
+      meta: {},
+    });
+    const { run } = createMinimalRun({
+      runOverrides: {
+        requiredVisibleReply: {
+          policy: {
+            retryInstruction:
+              "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+            fallbackText: "You mentioned me — what do you need?",
+            maxRetries: 1,
+          },
+          retriesAttempted: 1,
+          silenceObserved: true,
+        },
+      },
+    });
+
+    const result = await run();
+    const payloads = Array.isArray(result) ? result : result ? [result] : [];
+
+    expect(payloads).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ text: "You mentioned me — what do you need?" }),
+      ]),
+    );
   });
 
   it("does not start typing on assistant message start without prior text in message mode", async () => {

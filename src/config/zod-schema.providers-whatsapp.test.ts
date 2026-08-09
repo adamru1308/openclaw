@@ -3,6 +3,41 @@ import { describe, it, expect } from "vitest";
 import { WhatsAppConfigSchema, WhatsAppAccountSchema } from "./zod-schema.providers-whatsapp.js";
 
 describe("WhatsApp prompt config Zod validation", () => {
+  it("accepts direct-mention fallback modes at channel and account scope", () => {
+    const result = WhatsAppConfigSchema.safeParse({
+      directMentionFallbackByGroup: {
+        "123@g.us": "retry",
+        "456@g.us": "static",
+        "*": "off",
+      },
+      accounts: {
+        work: {
+          directMentionFallbackByGroup: {
+            "789@g.us": "retry",
+          },
+        },
+      },
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.directMentionFallbackByGroup?.["123@g.us"]).toBe("retry");
+      expect(result.data.directMentionFallbackByGroup?.["456@g.us"]).toBe("static");
+      expect(result.data.directMentionFallbackByGroup?.["*"]).toBe("off");
+      expect(result.data.accounts?.work?.directMentionFallbackByGroup?.["789@g.us"]).toBe("retry");
+    }
+  });
+
+  it("rejects an unknown direct-mention fallback mode", () => {
+    const result = WhatsAppConfigSchema.safeParse({
+      directMentionFallbackByGroup: {
+        "123@g.us": "always",
+      },
+    });
+
+    expect(result.success).toBe(false);
+  });
+
   it("validates group-level systemPrompt", () => {
     const config = {
       groups: {

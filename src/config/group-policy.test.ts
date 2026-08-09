@@ -16,6 +16,28 @@ function firstWarningCall(warningSpy: ReturnType<typeof vi.spyOn>): [unknown, { 
 }
 
 describe("resolveChannelGroupPolicy", () => {
+  it("does not treat direct-mention fallback canaries as a group admission allowlist", () => {
+    const cfg = {
+      channels: {
+        whatsapp: {
+          groupPolicy: "open",
+          directMentionFallbackByGroup: {
+            "123@g.us": "retry",
+          },
+        },
+      },
+    } as OpenClawConfig;
+
+    const policy = resolveChannelGroupPolicy({
+      cfg,
+      channel: "whatsapp",
+      groupId: "unrelated@g.us",
+    });
+
+    expect(policy.allowlistEnabled).toBe(false);
+    expect(policy.allowed).toBe(true);
+  });
+
   it("fails closed when groupPolicy=allowlist and groups are missing", () => {
     const cfg = {
       channels: {

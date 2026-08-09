@@ -57,6 +57,10 @@ const WhatsAppPluginHooksSchema = z
   .strict()
   .optional();
 
+const WhatsAppDirectMentionFallbackByGroupSchema = z
+  .record(z.string(), z.enum(["off", "static", "retry"]))
+  .optional();
+
 function stripDeprecatedWhatsAppNoopKeys(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return value;
@@ -89,6 +93,7 @@ function buildWhatsAppCommonShape(params: { useDefaults: boolean }) {
       ? GroupPolicySchema.optional().default("allowlist")
       : GroupPolicySchema.optional(),
     mentionPatterns: MentionPatternsPolicySchema.optional(),
+    directMentionFallbackByGroup: WhatsAppDirectMentionFallbackByGroupSchema,
     contextVisibility: ContextVisibilityModeSchema.optional(),
     historyLimit: z.number().int().min(0).optional(),
     dmHistoryLimit: z.number().int().min(0).optional(),

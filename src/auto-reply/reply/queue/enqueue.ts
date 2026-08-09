@@ -14,6 +14,7 @@ import {
 import { getExistingFollowupQueue, getFollowupQueue } from "./state.js";
 import {
   completeFollowupRunLifecycle,
+  type EnqueueFollowupRunOutcome,
   isFollowupRunAborted,
   markFollowupRunEnqueued,
   type FollowupRun,
@@ -98,13 +99,16 @@ export function enqueueFollowupRun(
   dedupeMode: QueueDedupeMode = "message-id",
   runFollowup?: (run: FollowupRun) => Promise<void>,
   restartIfIdle = true,
+  onOutcome?: (outcome: EnqueueFollowupRunOutcome) => void,
 ): boolean {
   if (isFollowupRunAborted(run)) {
+    onOutcome?.({ status: "rejected", reason: "aborted" });
     return false;
   }
   const queue = getFollowupQueue(key, settings);
   const recentMessageIdKey = dedupeMode !== "none" ? buildRecentMessageIdKey(run, key) : undefined;
   if (recentMessageIdKey && RECENT_QUEUE_MESSAGE_IDS.peek(recentMessageIdKey)) {
+    onOutcome?.({ status: "rejected", reason: "duplicate" });
     return false;
   }
 
@@ -116,11 +120,9 @@ export function enqueueFollowupRun(
 
   // Deduplicate: skip if the same message is already queued.
   if (shouldSkipQueueItem({ item: run, items: queue.items, dedupe })) {
+    onOutcome?.({ status: "rejected", reason: "duplicate" });
     return false;
   }
-  queue.lastEnqueuedAt = Date.now();
-  queue.lastRun = run.run;
-
   const shouldEnqueue = applyQueueDropPolicy({
     queue,
     summarize: (item) => normalizeOptionalString(item.summaryLine) || item.prompt.trim(),
@@ -133,7 +135,12 @@ export function enqueueFollowupRun(
         completeFollowupRunLifecycle(item);
       }
     },
+    canDrop: (item) => !item.run.requiredVisibleReply,
   });
+  if (!shouldEnqueue) {
+    onOutcome?.({ status: "rejected", reason: "overflow" });
+    return false;
+  }
   if (queue.dropPolicy === "summarize") {
     const overflow = queue.summarySources.length - queue.summaryLines.length;
     if (overflow > 0) {
@@ -164,10 +171,8 @@ export function enqueueFollowupRun(
       }
     }
   }
-  if (!shouldEnqueue) {
-    return false;
-  }
-
+  queue.lastEnqueuedAt = Date.now();
+  queue.lastRun = run.run;
   queue.items.push(run);
   markFollowupRunEnqueued(run);
   if (recentMessageIdKey) {
@@ -182,6 +187,7 @@ export function enqueueFollowupRun(
   if (restartIfIdle && !queue.draining) {
     kickFollowupDrainIfIdle(key);
   }
+  onOutcome?.({ status: "enqueued" });
   return true;
 }
 

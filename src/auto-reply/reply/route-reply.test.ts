@@ -6,6 +6,7 @@ import type {
   ChannelThreadingAdapter,
 } from "../../channels/plugins/types.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import { OutboundDeliveryError } from "../../infra/outbound/deliver-types.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
 import {
   createChannelTestPluginBase,
@@ -261,6 +262,28 @@ describe("routeReply", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toContain("aborted");
     expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
+  });
+
+  it("reports when delivery failed after sending an earlier chunk", async () => {
+    mocks.deliverOutboundPayloads.mockRejectedValueOnce(
+      new OutboundDeliveryError("later chunk failed", {
+        cause: new Error("later chunk failed"),
+        results: [{ channel: "whatsapp", messageId: "first-chunk" }],
+      }),
+    );
+
+    const res = await routeReply({
+      payload: { text: "a long reply" },
+      channel: "whatsapp",
+      to: "group@g.us",
+      cfg: {} as never,
+    });
+
+    expect(res).toMatchObject({
+      ok: false,
+      sentBeforeError: true,
+    });
+    expect(res.error).toContain("later chunk failed");
   });
 
   it("no-ops on empty payload", async () => {

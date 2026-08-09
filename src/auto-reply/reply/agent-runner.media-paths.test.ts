@@ -434,6 +434,41 @@ describe("runReplyAgent media path normalization", () => {
     expect(enqueueFollowupRunMock).not.toHaveBeenCalled();
   });
 
+  it("queues required-visible turns instead of losing their policy to active steering", async () => {
+    queueEmbeddedAgentMessageWithOutcomeAsyncMock.mockImplementation(async (sessionId: string) => ({
+      queued: true,
+      sessionId,
+      target: "embedded_run",
+      gatewayHealth: "live",
+    }));
+    const params = makeRunReplyAgentParams({
+      resolvedQueue: { mode: "steer" } as QueueSettings,
+      shouldSteer: true,
+      shouldFollowup: true,
+      isActive: true,
+      isRunActive: () => true,
+      isStreaming: true,
+    });
+    params.followupRun.run.requiredVisibleReply = {
+      policy: {
+        retryInstruction:
+          "You were directly mentioned. Silence is not permitted. Answer or ask one clarifying question.",
+        fallbackText: "You mentioned me — what do you need?",
+        maxRetries: 1,
+      },
+      retriesAttempted: 0,
+      silenceObserved: false,
+    };
+
+    await runReplyAgent(params);
+
+    expect(queueEmbeddedAgentMessageWithOutcomeAsyncMock).not.toHaveBeenCalled();
+    expect(enqueueFollowupRunMock).toHaveBeenCalledOnce();
+    expect(enqueueFollowupRunMock.mock.calls[0]?.[1].run.requiredVisibleReply).toBe(
+      params.followupRun.run.requiredVisibleReply,
+    );
+  });
+
   it("queues active prompts in followup mode without steering", async () => {
     await runReplyAgent(
       makeRunReplyAgentParams({

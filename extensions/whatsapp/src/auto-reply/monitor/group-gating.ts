@@ -13,7 +13,13 @@ import { resolveWhatsAppInboundPolicy } from "../../inbound-policy.js";
 import { requireWhatsAppInboundAdmission } from "../../inbound/admission.js";
 import type { AdmittedWebInboundMessage } from "../../inbound/types.js";
 import type { MentionConfig } from "../mentions.js";
-import { buildMentionConfig, debugMention, resolveOwnerList } from "../mentions.js";
+import {
+  buildMentionConfig,
+  debugMention,
+  isNativeBotMentionFromTargets,
+  resolveMentionTargets,
+  resolveOwnerList,
+} from "../mentions.js";
 import { stripMentionsForCommand } from "./commands.js";
 import { resolveGroupActivationFor } from "./group-activation.js";
 import {
@@ -197,6 +203,8 @@ export async function applyGroupGating(params: ApplyGroupGatingParams) {
     );
   }
 
+  const mentionTargets = resolveMentionTargets(mentionMsg, params.authDir);
+  const explicitlyMentionedBot = isNativeBotMentionFromTargets(mentionTargets);
   const mentionDebug = debugMention(mentionMsg, mentionConfig, params.authDir);
   params.replyLogger.debug(
     {
@@ -244,6 +252,7 @@ export async function applyGroupGating(params: ApplyGroupGatingParams) {
   });
   const effectiveWasMentioned = mentionDecision.effectiveWasMentioned || shouldBypassMention;
   params.msg.wasMentioned = effectiveWasMentioned;
+  params.msg.explicitlyMentionedBot = explicitlyMentionedBot;
   if (!shouldBypassMention && requireMention && mentionDecision.shouldSkip) {
     if (params.deferMissingMention === true) {
       params.logVerbose(
